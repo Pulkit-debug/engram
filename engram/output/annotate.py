@@ -23,7 +23,6 @@ import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
 import yaml
 
@@ -295,7 +294,6 @@ def _inject_k8s_labels(text: str, labels: dict[str, str]) -> tuple[str, bool]:
             nl = text.find("\n", cursor)
             if nl == -1:
                 break
-            line_start = cursor + 1 if text[cursor] == "\n" else cursor
             next_line = text[nl + 1: text.find("\n", nl + 1) if text.find("\n", nl + 1) != -1 else len(text)]
             # Stop when indentation breaks.
             if next_line and not next_line.startswith(label_indent) and not next_line.startswith(child_indent + " "):
@@ -377,7 +375,6 @@ def _apply_terraform_tags(content: str, ops: list[AnnotationOp]) -> tuple[str, b
 
     Idempotent: replaces existing engram.io/* tags rather than appending.
     """
-    by_name: dict[str, dict[str, str]] = {}
     for op in ops:
         # The resource name was hashed into the uid; the simplest path is to
         # rely on the resource row passed via plan_annotations -> here. But ops

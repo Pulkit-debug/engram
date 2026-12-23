@@ -156,7 +156,7 @@ def _render(intent, result) -> None:
     print(f"  resources:   {len(result.resolved_resources)}", file=sys.stderr)
     print(f"  dependents:  {len(result.dependents)}", file=sys.stderr)
     if result.reasons:
-        print(f"  reasons:", file=sys.stderr)
+        print("  reasons:", file=sys.stderr)
         for r in result.reasons[:6]:
             print(f"    - {r}", file=sys.stderr)
     if result.action == "block":

@@ -13,7 +13,6 @@ from pathlib import Path
 
 from engram.extractors.base import (
     BaseExtractor,
-    ExtractedEdge,
     ExtractedEntity,
     ExtractionResult,
 )

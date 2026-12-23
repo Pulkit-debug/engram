@@ -1,6 +1,6 @@
 """Engram MCP server — DevOps context and blast-radius layer.
 
-Eight tools exposed over MCP stdio:
+Ten tools exposed over MCP stdio:
 
   blast_radius     — Risk assessment BEFORE any destructive operation. The
                      killer feature: would have prevented DataTalks.Club.
@@ -23,7 +23,10 @@ import json
 import logging
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP
+try:
+    from mcp.server.mcpserver import MCPServer as FastMCP  # mcp 2.x
+except ModuleNotFoundError:
+    from mcp.server.fastmcp import FastMCP  # mcp 1.x
 
 from engram.config import load_config
 from engram.db import open_db

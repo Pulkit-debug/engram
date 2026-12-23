@@ -4,7 +4,6 @@ SecretsManager, Route53. Same mock pattern as test_cloud_import.py."""
 from __future__ import annotations
 
 import json
-import sys
 from types import SimpleNamespace
 
 

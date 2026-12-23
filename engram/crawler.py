@@ -23,7 +23,6 @@ from typing import TYPE_CHECKING
 from engram.extractors.base import ExtractionResult, get_extractor
 from engram.graph import (
     EdgeSpec, EntityRow, FileRow, ProjectRow, ResourceRow,
-    RISK_GREEN, RISK_ORANGE, RISK_RED,
     delete_file_and_dependents, entity_uid,
     resource_uid, upsert_edge, upsert_entity, upsert_file, upsert_project,
     upsert_resource, upsert_technology,

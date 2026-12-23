@@ -1,6 +1,5 @@
 """Tests for codified-context emission and drift detection."""
 
-from pathlib import Path
 
 from engram.graph import (
     FileRow, ProjectRow, ResourceRow,

@@ -13,7 +13,6 @@ Marked `asyncio` because the MCP stdio client is async-only.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import sys
@@ -35,8 +34,8 @@ def _seed_db():
     from engram.config import Config
     from engram.db import open_db
     from engram.graph import (
-        EdgeSpec, FileRow, ProjectRow, ResourceRow,
-        entity_uid, resource_uid, upsert_edge, upsert_entity, upsert_file,
+        FileRow, ProjectRow, ResourceRow,
+        entity_uid, resource_uid, upsert_entity, upsert_file,
         upsert_project, upsert_resource, EntityRow,
     )
 

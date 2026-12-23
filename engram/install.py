@@ -9,7 +9,6 @@ overwrite values for other servers — only the `engram` entry is touched.
 from __future__ import annotations
 
 import json
-import os
 import platform
 import shutil
 import sys

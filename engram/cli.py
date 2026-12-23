@@ -8,7 +8,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import sys
 
@@ -144,7 +143,7 @@ def clear() -> None:
     if cfg.db_path.exists():
         cfg.db_path.unlink()
         console.print(f"[green]Dropped {cfg.db_path}[/green]")
-    conn = open_db(cfg)
+    open_db(cfg).close()
     console.print(f"[green]Fresh DB initialized at {cfg.db_path}[/green]")
 
 
@@ -738,7 +737,7 @@ def import_cluster(context: str | None, namespace: str | None,
     conn = open_db(cfg)
     kind_list = [k.strip() for k in kinds.split(",") if k.strip()] if kinds else None
 
-    console.print(f"\n[bold]Importing live Kubernetes cluster[/bold]")
+    console.print("\n[bold]Importing live Kubernetes cluster[/bold]")
     console.print(f"  Context:   {context or '(current)'}")
     console.print(f"  Namespace: {namespace or 'all'}")
 
