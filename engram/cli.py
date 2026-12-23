@@ -52,7 +52,7 @@ def init() -> None:
         f"  Vector support:   {'yes (sqlite-vec)' if vec else 'no (lexical-only mode)'}\n\n"
         "[bold]Next:[/bold]\n"
         "  1. Edit ~/.engram/config.yaml — add your repo paths to watch_paths.\n"
-        "  2. Run [bold]engram index[/bold] (lands in next commit).\n"
+        "  2. Run [bold]engram index[/bold].\n"
         "  3. Run [bold]engram serve[/bold] and wire into Claude Code / Cursor.\n",
         title="Engram",
         border_style="green",
@@ -619,7 +619,7 @@ def diagnose() -> None:
         from engram.graph import graph_stats
         stats = graph_stats(conn)
         nonzero = {k: v for k, v in stats.items() if v}
-        console.print(f"  Graph:       {nonzero or 'empty — run `engram index` (lands next commit)'}")
+        console.print(f"  Graph:       {nonzero or 'empty — run `engram index`'}")
 
 
 @cli.command(name="import-cloud")
