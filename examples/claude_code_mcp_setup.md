@@ -8,7 +8,7 @@ Two ways to install. Pick whichever you prefer.
 pipx install engram-devops
 engram init                                  # create ~/.engram/, write default config
 engram index --path ~/projects               # index your repos (one-time)
-engram mcp install --target claude-code      # adds an MCP server entry to ~/.claude/mcp.json
+engram mcp install --target claude-code      # adds an MCP server entry to ~/.claude.json
 ```
 
 That's it. Restart Claude Code. The `blast_radius`, `infra_context`,
@@ -18,7 +18,7 @@ to every Claude Code session.
 
 ## Option B — Manual
 
-Add this entry to `~/.claude/mcp.json`:
+Add this entry to `~/.claude.json`:
 
 ```json
 {
@@ -89,6 +89,6 @@ is `block`. Read [`docs/HOOK_INTEGRATION.md`](../docs/HOOK_INTEGRATION.md)
 
 | Symptom | Fix |
 |---|---|
-| Claude Code doesn't see the tools after restart | Run `engram diagnose` to confirm the DB exists, then `cat ~/.claude/mcp.json` to confirm the entry is present. |
+| Claude Code doesn't see the tools after restart | Run `engram diagnose` to confirm the DB exists, then `cat ~/.claude.json` to confirm the entry is present. |
 | `command not found: engram` | Use Option A pipx flow, or use Option B with full path to the venv python. |
 | `engram serve` exits immediately when called by Claude | Run `engram serve` manually in a terminal — any error is printed to stderr. Most common: `ENGRAM_DATA_DIR` mismatch. |

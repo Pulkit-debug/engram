@@ -292,7 +292,7 @@ Engram is the **context and safety gate** that sits between the agent and the ac
 
 **v0.4.1 — alpha.**
 
-- ✅ 210 tests, including adversarial scenarios and a live MCP wire test, run in CI on Linux, macOS and Windows (28 more need the benchmark repos and are skipped by default)
+- ✅ 214 tests, including adversarial scenarios and a live MCP wire test, run in CI on Linux, macOS and Windows (28 more need the benchmark repos and are skipped by default)
 - ✅ Works with both the 1.x and 2.x `mcp` SDK
 - ✅ Real-world validated against [cert-manager](https://github.com/cert-manager/cert-manager) (1,217 files, 6.4 s) and [vault-helm](https://github.com/hashicorp/vault-helm) — see [docs/REAL_WORLD_VALIDATION.md](docs/REAL_WORLD_VALIDATION.md)
 - ✅ Terraform tag allowlist prevents `terraform plan` breakage on untaggable resource types
