@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import json
 
 from engram.drift import detect_drift, render_drift
 from engram.graph import (
-    EdgeSpec, EntityRow, FileRow, ProjectRow, ResourceRow,
-    entity_uid, resource_uid,
-    upsert_edge, upsert_entity, upsert_file, upsert_project, upsert_resource,
+    EdgeSpec, FileRow, ProjectRow, ResourceRow,
+    resource_uid,
+    upsert_edge, upsert_file, upsert_project, upsert_resource,
 )
 
 

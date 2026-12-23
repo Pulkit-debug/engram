@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   pull_request:
-    branches: [main]
+    branches: [main, master]
 
 jobs:
   test:
@@ -34,6 +34,12 @@ jobs:
 
       - name: Pytest
         run: pytest -v --tb=short
+
+      - name: MCP server on the 1.x SDK (Linux only)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          pip install "mcp<2"
+          pytest -v --tb=short tests/test_mcp_wire.py
 
       - name: End-to-end smoke (Linux only)
         if: matrix.os == 'ubuntu-latest'

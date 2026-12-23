@@ -11,8 +11,11 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import shutil
 import sys
+import tempfile
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -35,36 +38,59 @@ def _resolve_paths() -> dict[str, TargetSpec]:
     system = platform.system()
 
     if system == "Darwin":
-        cursor_cfg = home / "Library/Application Support/Cursor/User/globalStorage/cursor.mcp/config.json"
-        # Cursor also reads ~/.cursor/mcp.json — we prefer the canonical
-        # location but fall back to ~/.cursor/mcp.json if it exists.
+        vscode_user = home / "Library/Application Support/Code/User"
+    elif system == "Windows":
+        vscode_user = home / "AppData/Roaming/Code/User"
     else:
-        cursor_cfg = home / ".cursor/mcp.json"
+        vscode_user = home / ".config/Code/User"
 
     return {
-        "claude-code": TargetSpec(
-            name="claude-code",
-            config_path=home / ".claude/mcp.json",
-            pointer_path="mcpServers",
-        ),
-        "cursor": TargetSpec(
-            name="cursor",
-            config_path=cursor_cfg if cursor_cfg.exists() else home / ".cursor/mcp.json",
-            pointer_path="mcpServers",
-        ),
+        # User-scoped servers. Claude Code does not read ~/.claude/mcp.json.
+        "claude-code": TargetSpec("claude-code", home / ".claude.json", "mcpServers"),
+        "cursor": TargetSpec("cursor", home / ".cursor/mcp.json", "mcpServers"),
         "cline": TargetSpec(
-            name="cline",
-            config_path=home / ".config/cline/mcp.json"
-                if system != "Darwin"
-                else home / "Library/Application Support/cline/mcp.json",
-            pointer_path="mcpServers",
+            "cline",
+            vscode_user / "globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json",
+            "mcpServers",
         ),
-        "codex": TargetSpec(
-            name="codex",
-            config_path=home / ".codex/mcp.json",
-            pointer_path="mcpServers",
-        ),
+        "codex": TargetSpec("codex", home / ".codex/config.toml", "mcp_servers"),
     }
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    """Replace the file in one step and keep its permissions; these files hold other settings."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        if path.exists():
+            shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+_CODEX_BLOCK_RE = re.compile(r"(?ms)^\[mcp_servers\.engram(?:\.[^\]]*)?\]\n.*?(?=^\[|\Z)")
+
+
+def _install_codex(spec: TargetSpec, entry: dict[str, Any], dry_run: bool) -> dict[str, Any]:
+    """Codex uses TOML. Only the [mcp_servers.engram] block is added or replaced."""
+    text = spec.config_path.read_text(encoding="utf-8") if spec.config_path.exists() else ""
+    try:
+        existing = tomllib.loads(text).get("mcp_servers", {}).get("engram")
+    except tomllib.TOMLDecodeError:
+        return {"error": f"existing config at {spec.config_path} is not valid TOML"}
+    wanted = {"command": entry["command"], "args": entry["args"]}
+    action = "unchanged" if existing == wanted else "updated" if existing else "created"
+    if not dry_run and action != "unchanged":
+        rest = _CODEX_BLOCK_RE.sub("", text).rstrip()
+        block = (f"[mcp_servers.engram]\ncommand = {json.dumps(wanted['command'])}\n"
+                 f"args = {json.dumps(wanted['args'])}\n")
+        _write_atomic(spec.config_path, f"{rest}\n\n{block}" if rest else block)
+    return {"target": spec.name, "config_path": str(spec.config_path),
+            "action": action, "dry_run": dry_run, "entry": entry}
 
 
 def _engram_entry() -> dict[str, Any]:
@@ -97,6 +123,8 @@ def install(target: str, *, dry_run: bool = False) -> dict[str, Any]:
 
     spec = targets[target]
     entry = _engram_entry()
+    if target == "codex":
+        return _install_codex(spec, entry, dry_run)
 
     # Load existing config (or start fresh).
     config: dict[str, Any] = {}
@@ -117,10 +145,7 @@ def install(target: str, *, dry_run: bool = False) -> dict[str, Any]:
         action = "updated" if existing else "created"
 
     if not dry_run and action != "unchanged":
-        spec.config_path.parent.mkdir(parents=True, exist_ok=True)
-        spec.config_path.write_text(
-            json.dumps(config, indent=2) + "\n", encoding="utf-8",
-        )
+        _write_atomic(spec.config_path, json.dumps(config, indent=2, ensure_ascii=False) + "\n")
 
     return {
         "target": target,
@@ -143,6 +168,13 @@ def uninstall(target: str) -> dict[str, Any]:
     spec = targets[target]
     if not spec.config_path.exists():
         return {"target": target, "action": "noop", "config_path": str(spec.config_path)}
+    if target == "codex":
+        text = spec.config_path.read_text(encoding="utf-8")
+        rest = _CODEX_BLOCK_RE.sub("", text)
+        if rest != text:
+            _write_atomic(spec.config_path, rest)
+        return {"target": target, "action": "removed" if rest != text else "noop",
+                "config_path": str(spec.config_path)}
     try:
         config = json.loads(spec.config_path.read_text(encoding="utf-8") or "{}")
     except json.JSONDecodeError:
@@ -151,5 +183,5 @@ def uninstall(target: str) -> dict[str, Any]:
     if "engram" not in servers:
         return {"target": target, "action": "noop", "config_path": str(spec.config_path)}
     del servers["engram"]
-    spec.config_path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+    _write_atomic(spec.config_path, json.dumps(config, indent=2, ensure_ascii=False) + "\n")
     return {"target": target, "action": "removed", "config_path": str(spec.config_path)}

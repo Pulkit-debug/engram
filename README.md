@@ -1,6 +1,6 @@
 # Engram
 
-[![CI](https://github.com/pulkit-verma/engram/actions/workflows/ci.yml/badge.svg)](https://github.com/pulkit-verma/engram/actions/workflows/ci.yml)
+[![CI](https://github.com/Pulkit-debug/engram/actions/workflows/ci.yml/badge.svg)](https://github.com/Pulkit-debug/engram/actions/workflows/ci.yml)
 [![PyPI version](https://img.shields.io/pypi/v/engram-devops)](https://pypi.org/project/engram-devops/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
@@ -239,14 +239,14 @@ All labels carry the `engram.io/` prefix and are fully reversible with `engram u
 ## Install
 
 ```bash
-pipx install engram
+pipx install engram-devops
 engram init                                  # creates ~/.engram/, scans for repos
 engram index --path ~/projects               # build the graph
 engram mcp install --target claude-code      # one-line Claude Code install
 engram mcp install --target cursor           # one-line Cursor install
 ```
 
-Air-gapped? Use the `--offline` flag at install time. Engram bundles tree-sitter grammars and an optional tiny embedding model — no first-run download required.
+Air-gapped? Build a wheelhouse on a connected machine with `pip download engram-devops`, then install it with `pip install --no-index --find-links <dir> engram-devops`. Lexical search needs no model; only the optional `embed` extra does.
 
 ---
 
@@ -267,14 +267,14 @@ Your filesystem
    ┌────────────────────────┼──────────────────────┐
    ▼                        ▼                      ▼
 MCP server          Codified-context        Infrastructure
-(8 tools)           emitter (AGENTS.md)     annotator (labels)
+(10 tools)          emitter (AGENTS.md)     annotator (labels)
 ```
 
 **Storage:** A single `~/.engram/engram.db` SQLite file with [sqlite-vec](https://github.com/asg017/sqlite-vec) for HNSW vector search. Plain-text-readable. Backup with `cp`.
 
 **Extraction:** Tree-sitter for Python, JS, TS, YAML, HCL, Dockerfile. Hand-rolled deterministic parsers for Jenkinsfile, Helm template YAML, Makefile, docker-compose, shell, .env. No LLM in the extraction path.
 
-**Embeddings:** Optional. Lexical (FTS5) covers most DevOps queries well; embeddings are a `pip install engram[embed]` add-on for fuzzy semantic search.
+**Embeddings:** Optional. Lexical (FTS5) covers most DevOps queries well; embeddings are a `pip install 'engram-devops[embed]'` add-on for fuzzy semantic search.
 
 ---
 
@@ -290,9 +290,10 @@ Engram is the **context and safety gate** that sits between the agent and the ac
 
 ## Status
 
-**v0.2.0 — production-hardened alpha.**
+**v0.4.1 — alpha.**
 
-- ✅ 64 unit tests + 17 adversarial scenarios + 1 live MCP wire test, all green on Linux + Windows
+- ✅ 214 tests, including adversarial scenarios and a live MCP wire test, run in CI on Linux, macOS and Windows (28 more need the benchmark repos and are skipped by default)
+- ✅ Works with both the 1.x and 2.x `mcp` SDK
 - ✅ Real-world validated against [cert-manager](https://github.com/cert-manager/cert-manager) (1,217 files, 6.4 s) and [vault-helm](https://github.com/hashicorp/vault-helm) — see [docs/REAL_WORLD_VALIDATION.md](docs/REAL_WORLD_VALIDATION.md)
 - ✅ Terraform tag allowlist prevents `terraform plan` breakage on untaggable resource types
 - ✅ HMAC-signed AGENTS.md emissions with drift detection
@@ -303,7 +304,7 @@ See [docs/ROADMAP.md](docs/ROADMAP.md) for the build journey and [docs/ARCHITECT
 ## Reproduce everything in 60 seconds
 
 ```bash
-git clone https://github.com/pulkit-verma/engram
+git clone https://github.com/Pulkit-debug/engram
 cd engram
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"

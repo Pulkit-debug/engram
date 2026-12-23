@@ -388,7 +388,7 @@ every change byte-for-byte.
 re-emitting refuses to overwrite without `--force`.
 
 `engram mcp install --target all` writes the MCP entry into
-`~/.claude/mcp.json`, `~/.cursor/mcp.json`, `~/.config/cline/mcp.json`,
-and `~/.codex/mcp.json` idempotently.
+`~/.claude.json`, `~/.cursor/mcp.json`, the Cline settings file
+and `~/.codex/config.toml` idempotently.
 
 **34/34 pytest passing on Python 3.12.**

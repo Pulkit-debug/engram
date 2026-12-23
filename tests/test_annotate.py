@@ -7,7 +7,7 @@ from engram.graph import (
     resource_uid, upsert_file, upsert_project, upsert_resource,
 )
 from engram.output.annotate import (
-    apply_plan, plan_annotations, unlabel_all, ENGRAM_LABEL_PREFIX,
+    apply_plan, plan_annotations, unlabel_all,
 )
 
 

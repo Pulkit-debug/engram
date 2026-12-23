@@ -26,7 +26,7 @@ from typing import Any
 from engram.graph import (
     RISK_GREEN, RISK_ORANGE, RISK_RED,
     find_resource_by_name, find_resources_for_service,
-    get_edges_from, get_edges_to,
+    get_edges_to,
 )
 
 

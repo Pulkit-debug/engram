@@ -104,7 +104,7 @@ directly.
 ## Reproduce the comparison yourself
 
 ```bash
-git clone https://github.com/pulkit-verma/engram
+git clone https://github.com/Pulkit-debug/engram
 cd engram
 bash tests/build_fixture.sh /tmp/fix
 engram init && engram index --path /tmp/fix

@@ -7,7 +7,6 @@
 
 from pathlib import Path
 
-import pytest
 
 from engram.graph import (
     EdgeSpec, EntityRow, FileRow, ProjectRow, ResourceRow,

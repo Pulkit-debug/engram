@@ -32,7 +32,7 @@ If your idea doesn't fit, file an issue first — we'd rather discuss before you
 ## Setup
 
 ```bash
-git clone https://github.com/pulkit-verma/engram
+git clone https://github.com/Pulkit-debug/engram
 cd engram
 python3 -m venv .venv
 source .venv/bin/activate     # Windows: .venv\Scripts\activate
@@ -51,7 +51,7 @@ pytest
 ## Pull requests
 
 - Open an issue first for anything larger than a one-file fix.
-- Branch from `main`. One change per PR.
+- Branch from `master`. One change per PR.
 - Include a test that fails without your change.
 - Update [README.md](README.md) or [docs/](docs/) when behaviour changes.
 - Sign your commits if you can (`git commit -s`).
@@ -68,8 +68,7 @@ Open an issue with:
 
 ## Security
 
-Found a vulnerability? Don't open a public issue. Email pulkit-verma directly
-or use GitHub's "Report a vulnerability" feature on the repo.
+Found a vulnerability? Don't open a public issue. Use GitHub's "Report a vulnerability" feature on the repo.
 
 ## Code of Conduct
 
