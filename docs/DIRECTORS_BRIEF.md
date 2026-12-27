@@ -19,8 +19,9 @@ BLOCK  (red)  terraform destroy  datatalks_prod_db
   - 2 dependent resource(s) found: tf:aws_ecs_service payments, tf:aws_ecs_service orders.
 ```
 
-In Claude Code a hook does this for every shell command: destroying something in production is
-refused, destroying anything else needs a yes from the user. Other agents can ask through MCP.
+In Claude Code, Codex, Copilot CLI and Cursor a hook does this for every shell command: destroying
+something in production is refused, destroying anything else needs a yes from the user. Other agents
+can ask through MCP.
 
 **What it does not do.**
 

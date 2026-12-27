@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 
-from engram.hook.shell import SimpleCommand
+from engram.hook.shell import SimpleCommand, basename
 from engram.host import local_path
 
 DESTRUCTIVE = "destructive"
@@ -42,6 +43,9 @@ class CommandIntent:
     # False when we know something destructive runs but not exactly where, as with
     # `make destroy`. That is worth a question, never a hard block.
     precise: bool = True
+    # The same files bring it back, data included: `docker compose down` without -v, on this
+    # machine. Outside production and staging that is a daily command, not worth a question.
+    restorable: bool = False
 
 
 def _none(why: str) -> CommandIntent:
@@ -125,3 +129,16 @@ def _paths(cmd: SimpleCommand, names: list[str]) -> list[str]:
             p = os.path.join(cmd.cwd, p)
         out.append(os.path.normpath(p))
     return out
+
+
+def _inner_destructive(argv: list[str]) -> str:
+    """The destructive command run inside a container, if there is one."""
+    if not argv:
+        return ""
+    if basename(argv[0]) in ("sh", "bash", "ash") and len(argv) > 2:
+        text = argv[-1]
+    else:
+        text = " ".join(argv)
+    m = re.search(r"\brm\s+-\w*[rRf]\w*|\bdrop\s+(?:database|table|schema)\b|\btruncate\s+table\b"
+                  r"|\bflushall\b|\bflushdb\b|\bdropDatabase\b|\bdropdb\b|\bmkfs\b", text, re.I)
+    return m[0] if m else ""

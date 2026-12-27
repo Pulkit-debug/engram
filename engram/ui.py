@@ -21,6 +21,11 @@ err_console = Console(highlight=False, emoji=False, soft_wrap=True, stderr=True,
                       width=None if sys.stderr and sys.stderr.isatty() else _PIPED_WIDTH)
 
 
+def count(n: int, thing: str) -> str:
+    """"1 file", "2 files"."""
+    return f"{n:,} {thing}{'' if n == 1 else 's'}"
+
+
 def say(*parts: object | tuple[object, str], err: bool = False) -> None:
     """Print one line. A part is literal text, or a (text, style) pair."""
     line = Text()

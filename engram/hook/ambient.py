@@ -13,7 +13,7 @@ import os
 import re
 from typing import Mapping
 
-from engram.hook.classifier import CommandIntent
+from engram.hook.intent import CommandIntent
 
 
 def _read(path: str, limit: int = 256 * 1024) -> str:
@@ -49,6 +49,19 @@ def _docker_context() -> str:
                    .get("currentContext", ""))
     except (ValueError, AttributeError):
         return ""
+
+
+_LOCAL_DOCKER = re.compile(r"default$|desktop-|colima|orbstack|rancher-desktop|lima|rootless", re.I)
+
+
+def docker_is_local(host: str, context: str, env: Mapping[str, str] | None = None) -> bool:
+    """Does Docker act on this machine? The command line wins over the environment."""
+    env = os.environ if env is None else env
+    if not host and not context:
+        host, context = env.get("DOCKER_HOST", ""), env.get("DOCKER_CONTEXT", "") or _docker_context()
+    if host:
+        return bool(re.match(r"unix:|npipe:|fd:|/|(tcp|http)s?://(localhost|127\.0\.0\.1|\[::1\])\b", host))
+    return not context or bool(_LOCAL_DOCKER.match(context))
 
 
 def add_ambient_hints(intent: CommandIntent, env: Mapping[str, str] | None = None) -> None:

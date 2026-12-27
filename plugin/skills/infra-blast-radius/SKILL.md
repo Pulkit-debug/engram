@@ -71,4 +71,4 @@ engram annotate payments-legacy --env production --owner platform
 
 - It knows what is in the indexed files and imports. Something created by hand and never imported is unknown.
 - Secret values are redacted; only names and hosts are kept.
-- It advises. In Claude Code, `engram hook-install` makes the same check automatic for every shell command; offer it once, and install it only on a yes.
+- It advises. In Claude Code, Codex, Copilot CLI and Cursor, `engram hook-install` makes the same check automatic for every shell command; offer it once, and install it only on a yes.

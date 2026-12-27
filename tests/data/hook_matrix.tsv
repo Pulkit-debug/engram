@@ -141,7 +141,7 @@ ask|deny	helm rollback payments 3 -n prod
 ask|deny	kubectl rollout restart deploy/payments -n prod
 ask|deny	aws rds modify-db-instance --db-instance-identifier datatalks-prod-db --apply-immediately
 ask|deny	terraform destroy "unbalanced	fixture/infra/prod
-ask|deny	docker compose down	fixture2/webapp
+allow	docker compose down	fixture2/webapp
 ask|deny	docker rm -f payments	fixture2/webapp
 ask	kubectl delete deployment payments -n staging
 ask	aws rds delete-db-instance --db-instance-identifier staging-db

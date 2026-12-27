@@ -9,7 +9,7 @@ flowchart LR
     CLI[aws / gcloud / az / kubectl<br/>optional imports] --> DB
     CRAWLER --> LINKER[linker] --> DB[(SQLite)]
     DB --> ASSESS[assess]
-    ASSESS --> HOOK[Claude Code hook]
+    ASSESS --> HOOK[Agent hook]
     ASSESS --> MCP[MCP server]
     ASSESS --> SHELL[engram assess]
     DB --> MCP
@@ -62,7 +62,7 @@ is not stopped. Without an index the answer rests on names and paths, and says s
 
 | | What it does | Needs |
 |---|---|---|
-| **Hook** | Checks each command Claude Code is about to run in its Bash or PowerShell tool: allows it, asks you, or refuses it | `engram hook-install` |
+| **Hook** | Checks each shell command Claude Code, Codex, Copilot CLI or Cursor is about to run: allows it, asks you, or refuses it | `engram hook-install` |
 | **MCP server** | Ten tools an agent can call. The agent decides whether to call them | `engram mcp install` |
 | **AGENTS.md section** | A short summary for agents without MCP. Only the text between the two engram markers is written | `engram emit-agents-md` |
 | **Labels** | `engram.io/*` labels in Kubernetes manifests and Terraform tags | `engram label --apply` |

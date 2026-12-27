@@ -47,6 +47,7 @@ _WRAPPERS: dict[str, frozenset[str]] = {
     "builtin": frozenset(), "setsid": frozenset(), "unbuffer": frozenset(), "chronic": frozenset(),
     "npx": frozenset({"-p", "--package"}), "bunx": frozenset({"-p", "--package"}),
     "uvx": frozenset({"--from", "--with", "-p", "--python"}),
+    "sshpass": frozenset({"-p", "-f", "-P"}),
 }
 
 # `poetry run X`, `bundle exec X`: the word after the tool, and how many words follow it before X.
@@ -63,6 +64,24 @@ _RUNNER_VALUED = frozenset({
     "--python", "--extra", "--group", "--directory", "-C", "--dir", "-w", "--workspace",
 })
 _NODE_RUNNERS = frozenset({"npm", "pnpm", "yarn", "bun"})
+
+# Cloud CLIs that run a command on another machine, like ssh: the words that say so, the flags
+# that hold the command (() means the words that follow), and the flags that name the machine.
+_REMOTE: dict[str, tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...]] = {
+    "gcloud": (("compute ssh", ("--command",), ()),),
+    "aws": (("ssm send-command", ("--parameters",), ("--instance-ids", "--targets")),
+            ("ssm start-session", ("--parameters",), ("--target",)),
+            ("ecs execute-command", ("--command",), ("--cluster",))),
+    "az": (("vm run-command", ("--scripts",), ("-n", "--name", "--vm-name")),
+           ("vmss run-command", ("--scripts",), ("-n", "--name", "--vmss-name")),
+           ("aks command invoke", ("--command", "-c"), ("-n", "--name")),
+           ("container exec", ("--exec-command",), ("-n", "--name"))),
+    "fly": (("ssh console", ("-C", "--command"), ("-a", "--app")),),
+    "flyctl": (("ssh console", ("-C", "--command"), ("-a", "--app")),),
+    "heroku": (("run", (), ("-a", "--app")),),
+    "railway": (("ssh", (), ("-s", "--service")),),
+    "tsh": (("ssh", (), ()),),
+}
 
 
 @dataclass
@@ -448,9 +467,12 @@ def _unwrap(argv: list[str], env: dict[str, str], cwd: str, via: str, stdin_args
                 nested(" ".join(rest[1:]), f"ssh {rest[0]}", "")
             return
 
+        remote = _remote(tool, argv[1:])
+        if remote:
+            nested(remote[1], f"ssh {remote[0]}", "")
+
         if tool not in _WRAPPERS:
-            if argv[0].endswith((".sh", ".bash")):
-                _script(argv[0], cwd, nested)
+            if argv[0].endswith((".sh", ".bash")) and _script(argv[0], cwd, nested):
                 return
             verbs, skip = _RUNNERS.get(tool, ((), 0))
             rest = _skip_options(argv[1:], _RUNNER_VALUED)
@@ -526,6 +548,65 @@ def _package_script(name: str, cwd: str) -> str:
         return ""
 
 
+def _remote(tool: str, args: list[str]) -> tuple[str, str] | None:
+    """(machine, command) when a cloud CLI runs a command somewhere else."""
+    if tool not in _REMOTE:
+        return None
+    if args[:1] and args[0] in ("alpha", "beta"):
+        args = args[1:]
+    for verb, holds, names in _REMOTE[tool]:
+        words = verb.split()
+        if args[:len(words)] != words:
+            continue
+        rest, machine, text = args[len(words):], [], []
+        i = 0
+        while i < len(rest):
+            flag, eq, value = rest[i].partition("=")
+            i += 1
+            if flag == "--":
+                text += rest[i:]
+                break
+            if not flag.startswith("-"):
+                if holds:
+                    machine.append(rest[i - 1])
+                    continue
+                if tool == "tsh" and not machine:       # tsh ssh user@host rm -rf /data
+                    machine.append(rest[i - 1])
+                    continue
+                # heroku run -a shop rails db:drop: everything from here on, minus our own flags
+                body = rest[i - 1:]
+                for j, word in enumerate(body[:-1]):
+                    if word in names:
+                        machine.insert(0, body[j + 1])
+                        body = body[:j] + body[j + 2:]
+                        break
+                text += body
+                break
+            if not eq and i < len(rest) and not rest[i].startswith("-"):
+                value = rest[i]
+                i += 1
+            if flag in names:
+                machine.insert(0, value)
+            elif flag in holds:
+                text.append(_ssm_commands(value) if flag == "--parameters" else value)
+        if text:
+            return (machine[0] if machine else ""), " ".join(text)
+    return None
+
+
+def _ssm_commands(value: str) -> str:
+    """commands=["a","b"], commands=a or {"commands": ["a"]}, as `aws ssm` accepts them."""
+    m = re.search(r"[\"']?commands?[\"']?\s*[=:]\s*(.*)", value, re.S | re.I)
+    body = (m[1] if m else value).strip()
+    if body.startswith("["):
+        try:
+            found, _ = json.JSONDecoder().raw_decode(body)
+            return "\n".join(map(str, found))
+        except ValueError:
+            pass
+    return body.strip("[]{}\"' ")
+
+
 def _skip_options(args: list[str], with_value: frozenset[str]) -> list[str]:
     i = 0
     while i < len(args) and args[i].startswith("-") and args[i] != "-":
@@ -535,12 +616,13 @@ def _skip_options(args: list[str], with_value: frozenset[str]) -> list[str]:
     return args[i:]
 
 
-def _script(name: str, cwd: str, nested) -> None:
-    """Look inside a local script. Unreadable or unparseable scripts are skipped."""
+def _script(name: str, cwd: str, nested) -> bool:
+    """Look inside a local script. False if there is nothing to read; a broken one is skipped."""
     text = read_text(name, cwd)
     if not text:
-        return
+        return False
     try:
         nested(text, f"script {name}", cwd)
     except ShellParseError:
-        return
+        pass
+    return True

@@ -2,12 +2,25 @@
 
 from __future__ import annotations
 
+import itertools
 import sqlite3
 
 import pytest
 
+import engram.config
 from engram.config import Config
 from engram.db import open_db
+
+
+_number = itertools.count()
+
+
+@pytest.fixture(autouse=True)
+def _not_the_real_settings(tmp_path_factory, monkeypatch):
+    """No test may read or write the ~/.engram of whoever runs the suite."""
+    home = tmp_path_factory.getbasetemp() / f"engram-home-{next(_number)}"
+    monkeypatch.setattr(engram.config, "_USER_CONFIG_DIR", home)
+    monkeypatch.setattr(engram.config, "_USER_CONFIG_FILE", home / "config.yaml")
 
 
 @pytest.fixture()

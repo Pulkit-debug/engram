@@ -281,10 +281,13 @@ def http(cmd: SimpleCommand) -> CommandIntent:
     """curl, wget, httpie and `gh api` calls that delete something on another machine."""
     tool, args = cmd.argv[0], cmd.argv[1:]
     if tool == "gh":
-        if args[:2] == ["repo", "delete"]:
-            name = next((x for x in args[2:] if not x.startswith("-")), "")
-            return CommandIntent("gh repo delete", name, True, "gh repo delete",
-                                 op_class=DESTRUCTIVE, cwd=cmd.cwd, hints=[name] if name else [])
+        if args[:1] and args[0] in ("repo", "release", "secret", "variable") and \
+                args[1:2] in (["delete"], ["remove"]):
+            op = f"gh {args[0]} delete"
+            named = _parse_args(args[2:], frozenset({"-R", "--repo", "-e", "--env", "-o", "--org"}))
+            name = named.positional[0] if named.positional else ""
+            hints = [h for h in (name, *named.get("-R", "--repo", "-e", "--env")) if h]
+            return CommandIntent(op, name, True, op, op_class=DESTRUCTIVE, cwd=cmd.cwd, hints=hints)
         if args[:1] != ["api"]:
             return _none("gh without api")
         args = args[1:]

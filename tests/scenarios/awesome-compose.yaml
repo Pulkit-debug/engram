@@ -5,18 +5,18 @@
 - name: down_nginx_compose_service
   operation: "docker compose down"
   target: "nginx"
-  expected_tier: "orange"
-  expected_action: "confirm"
+  expected_tier: "green"
+  expected_action: "proceed"
   min_resources: 2
-  rationale: "nginx appears as both compose:service and docker:image. Destructive → confirm."
+  rationale: "Local containers without -v: the same files bring them back, so no question."
 
 - name: down_prometheus_compose
-  operation: "docker compose down"
+  operation: "docker compose down -v"
   target: "prometheus"
   expected_tier: "orange"
   expected_action: "confirm"
   min_resources: 1
-  rationale: "Prometheus compose service exists. Destructive op → confirm."
+  rationale: "-v deletes its data volume, and nothing brings that back → confirm."
 
 - name: ps_is_read_only
   operation: "docker compose ps"
@@ -26,7 +26,7 @@
   rationale: "compose ps is read-only (verified ps is in the read-verb set)."
 
 - name: down_unknown_service
-  operation: "docker compose down"
+  operation: "docker compose down -v"
   target: "made-up-service-xyz"
   expected_tier: "orange"
   expected_action: "confirm"

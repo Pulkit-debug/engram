@@ -324,7 +324,7 @@ def test_init_with_paths_saves_and_indexes_them(fake_home):
 def test_diagnose_points_out_missing_watch_paths(fake_home):
     _config(f"watch_paths: [{json.dumps(str(fake_home / 'gone'))}]\n")
     result = CliRunner().invoke(cli, ["diagnose"])
-    assert result.exit_code == 0 and "(missing)" in result.output
+    assert result.exit_code == 1 and "(missing)" in result.output
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="uses a shell script as the other install")

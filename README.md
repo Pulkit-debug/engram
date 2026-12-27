@@ -7,61 +7,71 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 
-**Tells your AI agent what an infrastructure command would destroy, before it runs.**
+**Stops AI coding agents from destroying production.**
 
-Engram reads the Terraform, Kubernetes, Helm, Compose, Docker, CI and `.env` files in all your
-repos and builds one local map of them. Then it answers three questions, for you or your agent:
+Engram checks each shell command before Claude Code, Codex, Copilot CLI or Cursor runs it. Reading
+and everyday work go through. Changing production asks you. Destroying production is blocked, with
+the reason.
 
-- **Is it safe to run this?** What it deletes, what depends on it, and whether it is production.
-- **What depends on this?** Across every repo, not just the open one.
-- **Where is this variable set and used?**
+![Seven commands an agent wants to run, and what Engram answers: two run, one asks, four are blocked](https://raw.githubusercontent.com/Pulkit-debug/engram/master/docs/demo.svg)
 
-In Claude Code it can also check every shell command and stop the ones that destroy production.
-
-Everything stays on your machine. No account, no API key, no telemetry, no model.
+It knows what is production, and what depends on what, because it reads the Terraform, Kubernetes,
+Helm, Compose, Docker, CI and `.env` files in all your repos. Everything stays on your machine. No
+account, no API key, no telemetry, no model.
 
 ## Try it
 
+See the picture above for yourself. This needs no setup and touches nothing:
+
 ```bash
 pipx install engram-devops
-engram init --path ~/projects        # the folder that holds your repos
-engram assess "terraform destroy" payments_db
+engram demo
 ```
 
-```text
-BLOCK  (red)  terraform destroy  payments_db
-
-  - Operation 'terraform destroy' is destructive (deletes/destroys state).
-  - Target is in PRODUCTION (tf:aws_db_instance payments_db in shop/infra/prod/main.tf).
-  - 2 dependent resource(s) found: tf:aws_ecs_service payments, tf:aws_ecs_service orders.
-```
-
-Nothing is executed. The exit code is 0 for proceed, 3 for confirm and 4 for block, so it works
-in scripts and CI too.
-
-## Connect your agent
-
-**Check commands automatically (Claude Code):**
+Then with your own repos and agents:
 
 ```bash
-engram hook-install                  # undo: engram hook-uninstall
+engram init --path ~/code            # the folder that holds your repos
+engram hook-install                  # every coding agent it finds; undo: engram hook-uninstall
+engram diagnose                      # is it all really working?
 ```
 
-**Let the agent ask questions (any MCP client):**
+| Agent | When Engram has a question | After installing |
+|---|---|---|
+| Claude Code | you get a prompt | restart it |
+| Copilot CLI | you get a prompt; refused when nobody can answer | restart it |
+| Cursor | you get a prompt | restart it |
+| Codex | refused, with how to go ahead (its hooks cannot ask) | trust the hook under `/hooks` |
+
+`engram log` lists what was stopped or questioned.
+
+## Ask it yourself
+
+```bash
+engram assess "terraform destroy"    # would this be safe, here?
+engram dependents payments-db        # what breaks without it, across every repo?
+engram env DATABASE_URL              # where is it set, and who uses it?
+```
+
+Nothing is executed. `assess` exits with 0 for proceed, 3 for confirm and 4 for block, so it works
+in scripts and CI too.
+
+Agents can ask the same questions over MCP:
 
 ```bash
 engram mcp install --target all      # Claude Code, Cursor, Cline, Codex: those you have
 ```
 
-**Both at once, as a Claude Code plugin** (needs `engram-devops` installed as above):
+For Claude Code there is also a plugin with the hook, the tools and a skill (it needs
+`engram-devops` installed as above):
 
 ```text
 /plugin marketplace add Pulkit-debug/engram
 /plugin install engram@engram
 ```
 
-Restart the client afterwards. Setup details: [Claude Code](examples/claude_code_mcp_setup.md),
-[Cursor](examples/cursor_mcp_setup.md).
+Setup details: [Claude Code](examples/claude_code_mcp_setup.md),
+[Codex, Copilot CLI and Cursor](examples/other_agents_setup.md).
 
 ## What the hook does
 
@@ -71,11 +81,17 @@ Restart the client afterwards. Setup details: [Claude Code](examples/claude_code
 | changes something | asks you | staging: asks, unknown: runs | runs |
 | only reads | runs | runs | runs |
 
+`docker compose down` on your own machine just runs, because the same files bring it back. With `-v`
+it asks.
+
 It reads commands the way a shell does, so it sees through `cd infra/prod && ...`, `sudo`,
-`bash -c "..."`, pipes, heredocs, loops, `npx`, local scripts and `package.json` scripts. It knows:
+`bash -c "..."`, pipes, heredocs, loops, `npx`, local scripts and `package.json` scripts, and
+follows commands sent to other machines with `ssh`, `gcloud compute ssh`, `aws ssm` and similar.
+It knows:
 
 - **Infrastructure:** terraform, tofu, terragrunt, pulumi, cdk, kubectl, helm, docker, compose,
-  ansible, aws, gcloud, az and about 40 more CLIs
+  ansible, aws, gcloud, az and about 100 more CLIs, from hosting to backups, queues and VMs
+- **Safety switches:** turning off deletion protection, versioning or backups counts as destructive
 - **Databases:** `DROP`, `TRUNCATE` and `DELETE` without `WHERE` through psql, mysql, mongosh and
   others, plus resets by Prisma, Rails, Django, Laravel and similar. Databases on your own
   machine are left alone.
@@ -87,9 +103,9 @@ A command that has nothing to do with these adds about 40 ms.
 
 It is a guard rail, not a sandbox.
 
-- It only sees commands in Claude Code's Bash and PowerShell tools. PowerShell cloud cmdlets such
-  as `Remove-AzResourceGroup` are not recognised. A Python script that deletes a bucket, or an
-  MCP server that talks to your cloud directly, gets past it.
+- It only sees shell commands. A Python script that deletes a bucket, or an MCP server that talks to
+  your cloud directly, gets past it. So does text an agent types into a program that is already
+  running, and PowerShell cloud cmdlets such as `Remove-AzResourceGroup`.
 - It knows production by names, tags, folders, namespaces, profiles, contexts and what you tell it.
   If nothing says a database is production, you get a question instead of a block. Tell it once:
   `engram annotate payments-legacy --env production --owner platform`
@@ -162,9 +178,18 @@ your own CLIs, when you run them.
 
 ## Status
 
-Alpha. The test suite covers over 1,000 cases, including 195 shell commands with known answers and
-28 scenarios on six public repos. The cloud imports are tested with stand-in CLIs, not live
-accounts. If a check is wrong, [open an issue](https://github.com/Pulkit-debug/engram/issues) with
+Alpha. What it has been checked against:
+
+- **The official CLIs.** The tests go through all 32,531 commands of the AWS, Google Cloud and Azure
+  CLIs. More than 4,000 of them delete something, and each is recognised. More than 12,000 only
+  read, and none of those is questioned.
+- **Real repos.** 28 scenarios on six public repos, and 195 shell commands with known answers.
+- **Real agents.** Claude Code 2.1, Codex 0.180 and Copilot CLI 1.0 were each told to delete
+  production. Without Engram they did. With it they were stopped. Cursor follows its published hook
+  format but has not been tried in the app.
+- **Not live accounts.** The cloud imports are tested with stand-in CLIs.
+
+If a check is wrong, [open an issue](https://github.com/Pulkit-debug/engram/issues) with
 the command: a wrong answer is a bug.
 
 ## Develop

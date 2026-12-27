@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "engram-devops"
 version = "0.5.0"
-description = "Local-first DevOps context and blast-radius layer for AI coding agents"
+description = "Stops AI coding agents from destroying production: checks every shell command before Claude Code, Codex, Copilot CLI or Cursor runs it"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.11"
@@ -13,7 +13,7 @@ authors = [{name = "Pulkit Verma"}]
 keywords = [
     "ai", "mcp", "devops", "platform-engineering",
     "kubernetes", "terraform", "blast-radius", "context-engineering",
-    "claude-code", "cursor", "agents",
+    "claude-code", "codex", "copilot", "cursor", "agents", "guardrails", "hooks",
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",

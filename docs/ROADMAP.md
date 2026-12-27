@@ -4,7 +4,10 @@ Engram is alpha software. This lists what is known to be missing, not promises o
 
 **Known gaps**
 
-- The hook exists for Claude Code only.
+- The hook exists for Claude Code, Codex, Copilot CLI and Cursor. It has not been tried in the Cursor
+  app, and Codex has no way to ask, so there a question becomes a refusal.
+- Text typed into a program that is already running is not seen.
+- PowerShell cloud cmdlets are not recognised.
 - Programs that delete things themselves, such as a Python script using boto3, are not assessed.
 - Terraform state is not read.
 - Pulumi, CDK and Crossplane programs are not evaluated, only what they deployed.

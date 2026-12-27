@@ -277,7 +277,8 @@ def assess(
 
     Returns a fully-populated BlastRadiusResult. Never raises on missing data;
     an unknown target of a destructive operation is RISK_ORANGE with
-    action='confirm' (better to ask than to silently miss).
+    action='confirm' (better to ask than to silently miss), unless the same files bring it
+    back, as after a local `docker compose down`.
     """
     from engram.hook.classifier import CommandIntent, classify
 
@@ -366,7 +367,9 @@ def assess_intent(
 
     # Step 5: tier and action.
     tier = tier_for_environment(result.environment)
-    if op_class == "destructive":
+    if op_class == "destructive" and intent.restorable and tier == RISK_GREEN:
+        result.risk_tier, result.action = RISK_GREEN, "proceed"
+    elif op_class == "destructive":
         # Only production is ever blocked. A count of dependents is reported, not judged:
         # it says how much is connected, not how much it would hurt.
         result.risk_tier = RISK_RED if tier == RISK_RED else RISK_ORANGE
@@ -513,7 +516,10 @@ def _environment(
         signals.append((infer_environment_from_path(intent.kube_context),
                         f"kube context '{intent.kube_context}'"))
     for hint in intent.hints:
-        signals.append((infer_environment_from_path(os.path.basename(hint)), f"'{hint}'"))
+        # .../resourceGroups/shop-prod/providers/...: any part of a URL's path can say it.
+        url = re.match(r"https?://[^/]+/(.*)", hint)
+        signals.append((infer_environment_from_path(url[1] if url else os.path.basename(hint)),
+                        f"'{hint}'"))
     if not acting:
         for path in intent.paths or ([intent.cwd] if intent.directory_scoped and intent.cwd
                                      else []):

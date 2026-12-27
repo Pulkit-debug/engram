@@ -1,10 +1,4 @@
-"""Engram CLI — minimal surface for v0.2.0.
-
-  engram init    — create config, prepare data dir
-  engram status  — graph stats
-  engram serve   — start the MCP server
-  engram assess  — debug entrypoint for blast_radius from the terminal
-"""
+"""The `engram` command. `engram --help` lists what it does."""
 
 from __future__ import annotations
 
@@ -24,8 +18,26 @@ console = Console()
 logger = logging.getLogger(__name__)
 
 
+_SECTIONS = (
+    ("Start here", ("demo", "init", "hook-install", "diagnose", "log")),
+    ("Ask", ("assess", "dependents", "context", "env", "drift")),
+    ("Keep it current", ("index", "import-cloud", "import-cluster", "infer", "status", "clear")),
+    ("Connect agents", ("mcp", "serve", "hook", "hook-uninstall", "emit-agents-md", "check-drift")),
+    ("Teach it", ("annotate", "label", "unlabel")),
+)
+
+
 class _Cli(click.Group):
-    """Show an EngramError as a one-line message, from whichever command raised it."""
+    """Group the commands by what they are for, and show an EngramError as one line."""
+
+    def format_commands(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
+        placed = {name for _, names in _SECTIONS for name in names}
+        rest = tuple(n for n in self.list_commands(ctx) if n not in placed)
+        for title, names in (*_SECTIONS, ("Other", rest)):
+            rows = [(n, self.commands[n].get_short_help_str(90)) for n in names]
+            if rows:
+                with formatter.section(title):
+                    formatter.write_dl(rows, col_max=16)
 
     def invoke(self, ctx: click.Context):
         try:
@@ -34,11 +46,17 @@ class _Cli(click.Group):
             raise click.ClickException(str(exc)) from exc
 
 
-@click.group(cls=_Cli)
+@click.group(cls=_Cli, context_settings={"max_content_width": 110})
 @click.option("--debug", is_flag=True, help="Verbose logging")
 @click.version_option()
 def cli(debug: bool) -> None:
-    """Engram — Local-first DevOps context and blast-radius layer for AI agents."""
+    """Stops AI coding agents from destroying production.
+
+    \b
+    See it work, nothing to set up:   engram demo
+    Index your repos:                 engram init --path ~/code
+    Protect your agents:              engram hook-install
+    """
     logging.basicConfig(
         level=logging.DEBUG if debug else logging.WARNING,
         format="%(levelname)s %(name)s: %(message)s",
@@ -51,7 +69,7 @@ def cli(debug: bool) -> None:
               help="Directory to watch: saved to watch_paths and indexed now. Repeatable.")
 @click.pass_context
 def init(ctx: click.Context, paths: tuple[str, ...]) -> None:
-    """Create the config file and database. With --path, also index your repos."""
+    """Set up Engram and index your repos (--path ~/code)."""
     from pathlib import Path
 
     cfg_path = write_default_user_config()
@@ -63,25 +81,21 @@ def init(ctx: click.Context, paths: tuple[str, ...]) -> None:
     if paths:
         ctx.invoke(index, paths=paths, force=False)
 
-    steps = ["[bold]engram mcp install --target all[/bold]  (register Engram with your agents)",
-             "[bold]engram hook-install[/bold]  (have Claude Code run engram-hook before each "
-             "shell command, so destructive ones are checked; undo with engram hook-uninstall)"]
+    console.print("\n[bold green]Engram is ready.[/bold green]  Next:")
+    steps = [("engram hook-install", "check every command your coding agents run"),
+             ("engram mcp install --target all", "let them ask Engram what depends on what")]
     if not cfg.watch_paths:
-        steps.insert(0, "[bold]engram init --path ~/code[/bold]  "
-                        "(index the directory that holds your repos)")
-    console.print("\n[bold green]Engram is ready.[/bold green]")
-    console.print(f"  Config:    {cfg_path}", soft_wrap=True)
-    console.print(f"  Database:  {cfg.db_path}", soft_wrap=True)
-    console.print("\n[bold]Next:[/bold]")
-    for n, step in enumerate(steps, 1):
-        console.print(f"  {n}. {step}", soft_wrap=True)
+        steps.insert(0, ("engram init --path ~/code", "index the folder that holds your repos"))
+    for n, (command, why) in enumerate(steps, 1):
+        console.print(f"  {n}. [bold]{command:<32}[/bold] {why}", soft_wrap=True)
+    console.print(f"\n[dim]Settings: {cfg_path}[/dim]", soft_wrap=True)
 
 
 @cli.command()
 def status() -> None:
-    """Show database stats and integrity."""
+    """Show what is indexed, and that the database is sound."""
     from engram.db import compact_if_pending
-    from engram.graph import graph_stats
+    from engram.output.readable import graph_summary
 
     cfg = load_config()
     if not cfg.db_path.exists():
@@ -91,19 +105,12 @@ def status() -> None:
         return
     conn = open_db(cfg)
     compact_if_pending(conn)
-    stats = graph_stats(conn)
-
-    table = Table(title="Engram Status", border_style="green")
-    table.add_column("Table", style="bold")
-    table.add_column("Rows", justify="right")
-    for k, v in stats.items():
-        table.add_row(k, str(v))
-    console.print(table)
-
+    for name, value in graph_summary(conn):
+        console.print(f"  {name + ':':<11} {value}", markup=False, soft_wrap=True)
     ok = integrity_check(conn)
-    console.print(f"  Integrity: [{'green' if ok else 'red'}]{ 'ok' if ok else 'CORRUPTED'}[/{'green' if ok else 'red'}]")
-    console.print(f"  Schema:    v{schema_version(conn)}")
-    console.print(f"  Database:  {cfg.db_path}", soft_wrap=True)
+    console.print(f"  Database:   {cfg.db_path}  ", end="", markup=False, soft_wrap=True)
+    console.print(f"(v{schema_version(conn)}, " +
+                  ("[green]ok[/green])" if ok else "[red]CORRUPTED[/red])"))
     if not ok:
         console.print("  Run [bold]engram clear[/bold], then [bold]engram index[/bold], to rebuild it.")
         sys.exit(1)
@@ -114,7 +121,7 @@ def status() -> None:
               help="Path(s) to index. Repeatable. Overrides watch_paths.")
 @click.option("--force", is_flag=True, help="Re-index files regardless of content hash.")
 def index(paths: tuple[str, ...], force: bool) -> None:
-    """Crawl filesystem, extract resources/entities, build the graph.
+    """Read your repos and work out what depends on what.
 
     Only new and changed files are read. Files deleted from disk leave the graph,
     unless their directory cannot be read right now.
@@ -122,6 +129,8 @@ def index(paths: tuple[str, ...], force: bool) -> None:
     import time
     from pathlib import Path
     from engram.crawler import index_paths
+    from engram.output.readable import graph_summary
+    from engram.ui import count
 
     cfg = load_config()
     conn = open_db(cfg)
@@ -130,39 +139,24 @@ def index(paths: tuple[str, ...], force: bool) -> None:
         console.print("[yellow]No paths to index. Pass --path or edit ~/.engram/config.yaml.[/yellow]")
         sys.exit(1)
 
-    console.print(f"\n[bold]Indexing[/bold] {len(target_paths)} path(s)...")
     for p in target_paths:
-        console.print(f"  - {p}", markup=False, soft_wrap=True)
+        console.print(f"Indexing {p}", markup=False, soft_wrap=True)
     t0 = time.time()
     with console.status("[bold green]Crawling..."):
         stats = index_paths(conn, cfg, paths=target_paths, force=force)
     elapsed = time.time() - t0
 
-    table = Table(title="Indexing Complete", border_style="green", show_header=False)
-    table.add_column("Metric", style="bold")
-    table.add_column("Value", justify="right")
-    table.add_row("Files scanned",       str(stats.files_scanned))
-    table.add_row("Files indexed",       str(stats.files_indexed))
-    table.add_row("Files skipped",       str(stats.files_skipped))
+    same = stats.files_scanned - stats.files_indexed - stats.files_failed
+    read = f"Read {count(stats.files_indexed, 'new or changed file')} in {elapsed:.1f}s"
+    if same > 0:
+        read += f", {same:,} unchanged"
     if stats.files_pruned:
-        table.add_row("Deleted files removed", str(stats.files_pruned))
+        read += f", {stats.files_pruned:,} deleted"
     if stats.files_failed:
-        table.add_row("Files failed",    str(stats.files_failed))
-    table.add_row("Projects found",      str(stats.projects_found))
-    table.add_row("Resources extracted", str(stats.resources_extracted))
-    table.add_row("Entities extracted",  str(stats.entities_extracted))
-    table.add_row("Edges created",       str(stats.edges_created))
-    table.add_row("Technologies",        str(len(stats.technologies)))
-    table.add_row("Time",                f"{elapsed:.1f}s")
-    console.print(table)
-
-    if stats.extractor_hits:
-        ext_table = Table(title="Extractor Coverage", border_style="cyan")
-        ext_table.add_column("Extractor", style="bold")
-        ext_table.add_column("Files", justify="right")
-        for name, n in sorted(stats.extractor_hits.items(), key=lambda x: -x[1]):
-            ext_table.add_row(name, str(n))
-        console.print(ext_table)
+        read += f", {stats.files_failed:,} failed"
+    console.print(f"[green]{read}.[/green]")
+    for name, value in graph_summary(conn):
+        console.print(f"  {name + ':':<11} {value}", markup=False, soft_wrap=True)
 
     for warning in stats.warnings[:20]:
         console.print(f"! {warning}", style="yellow", markup=False, soft_wrap=True)
@@ -425,7 +419,7 @@ def annotate(target: str, environment: str | None, owner: str | None,
              runbook: str | None, note: str | None,
              extra_key: str | None, extra_value: str | None,
              remove: bool) -> None:
-    """Bolt your knowledge onto a discovered resource.
+    """Tell Engram what it cannot see: environment, owner, runbook, notes.
 
     For everything Engram can't auto-detect (click-ops ECS services, an EC2
     that "just runs prod", an RDS with no tags), tell Engram once. Every
@@ -664,7 +658,7 @@ def assess(operation: str, target: str, namespace: str, cwd: str, as_json: bool)
 @click.option("--max-rows", default=30, show_default=True, type=click.IntRange(min=0),
               help="Max rows per section in the text output.")
 def drift(as_json: bool, max_rows: int) -> None:
-    """Show resources in cloud but not in IaC, and vice versa.
+    """List what is live but in no code, and what is in code but not live.
 
     The drift report compares cloud-discovered resources (from
     `engram import-cloud` / `engram import-cluster`) against IaC-defined
@@ -700,123 +694,244 @@ def drift(as_json: bool, max_rows: int) -> None:
     sys.exit(report.exit_code)
 
 
+def _answer(text: str, as_json: bool, show) -> None:
+    """JSON for programs, a readable layout for a person at a terminal."""
+    import json as _json
+
+    if as_json or not sys.stdout.isatty():
+        click.echo(text)
+    else:
+        show(_json.loads(text))
+
+
+_json_option = click.option("--json", "as_json", is_flag=True,
+                            help="Print JSON, as is always done when the output is piped.")
+
+
 @cli.command(name="dependents")
 @click.argument("target")
-def dependents_cmd(target: str) -> None:
-    """What depends on TARGET? Prints JSON (same answer as the MCP tool)."""
+@_json_option
+def dependents_cmd(target: str, as_json: bool) -> None:
+    """What depends on TARGET? (Same answer as the MCP tool.)"""
     from engram.mcp_server import dependents_of
-    click.echo(dependents_of(target))
+    from engram.output import readable
+    _answer(dependents_of(target), as_json, readable.dependents)
 
 
 @cli.command(name="context")
 @click.argument("target")
 @click.option("--token-budget", default=2000, show_default=True, help="Approximate size limit.")
-def context_cmd(target: str, token_budget: int) -> None:
-    """Everything known about a service, file or folder. Prints JSON."""
+@_json_option
+def context_cmd(target: str, token_budget: int, as_json: bool) -> None:
+    """Everything known about a service, file or folder."""
     from engram.mcp_server import infra_context
-    click.echo(infra_context(target, token_budget))
+    from engram.output import readable
+    _answer(infra_context(target, token_budget), as_json, readable.context)
 
 
 @cli.command(name="env")
 @click.argument("name")
-def env_cmd(name: str) -> None:
-    """Where is the environment variable NAME set and used? Prints JSON."""
+@_json_option
+def env_cmd(name: str, as_json: bool) -> None:
+    """Where is the environment variable NAME set and used?"""
     from engram.mcp_server import trace_env_var
-    click.echo(trace_env_var(name))
+    from engram.output import readable
+    _answer(trace_env_var(name), as_json, readable.env_var)
+
+
+@cli.command()
+@click.option("--svg", type=click.Path(dir_okay=False), hidden=True,
+              help="Also save the output as a picture: docs/demo.svg is made this way.")
+def demo(svg: str | None) -> None:
+    """See what Engram does, on a made-up company. Nothing to set up, nothing is run."""
+    from engram.demo import render, run_demo, save_picture
+    from engram.ui import console as out
+
+    shown = run_demo()
+    render(shown, out)
+    if svg:
+        save_picture(shown, svg)
+
+
+@cli.command(name="log")
+@click.option("--last", default=20, show_default=True, type=click.IntRange(min=1),
+              help="How many to show.")
+@click.option("--json", "as_json", is_flag=True, help="Print one JSON object per line.")
+def log_cmd(last: int, as_json: bool) -> None:
+    """Commands the hook stopped, questioned, or let through on an override.
+
+    Kept on this machine only, without the full command line.
+    """
+    import json as _json
+    from datetime import datetime
+
+    from engram.hook.journal import read
+    from engram.output.readable import short
+    from engram.ui import say
+
+    entries = read(load_config().data_dir)
+    if as_json:
+        for e in entries[-last:]:
+            click.echo(_json.dumps(e))
+        return
+    if not entries:
+        say("Nothing yet. This lists what the hook stops or questions once an agent runs commands.")
+        say("Is it installed? ", ("engram diagnose", "bold"), " checks.")
+        return
+    names = {"block": ("blocked", "bold red"), "confirm": ("asked", "yellow"),
+             "overridden": ("override", "magenta")}
+    for e in entries[-last:]:
+        try:
+            when = datetime.fromisoformat(e["at"]).astimezone().strftime("%Y-%m-%d %H:%M")
+        except (TypeError, ValueError):
+            when = str(e["at"])
+        word, style = names.get(e["action"], (str(e["action"]), ""))
+        target = e.get("target") or ""
+        say(when, "  ", (f"{word:<9}", style), (str(e.get("operation", "")), "bold"),
+            f" {target}" if target and target not in e.get("operation", "") else "",
+            (f"  {e.get('environment') or 'environment unknown'}, {e.get('agent')}, "
+             f"in {short(str(e.get('cwd') or '')) or '?'}", "dim"))
+    counts = {word: sum(e["action"] == key for e in entries) for key, (word, _) in names.items()}
+    say(f"\nIn total: {counts['blocked']} blocked, {counts['asked']} asked, "
+        f"{counts['override']} let through by ENGRAM_HOOK_ALLOW.")
 
 
 @cli.command(name="hook")
-def hook_cmd() -> None:
-    """Read a Claude Code PreToolUse payload from stdin and answer allow, ask or deny.
+@click.option("--agent", default="claude-code", show_default=True,
+              type=click.Choice(["claude-code", "codex", "copilot", "cursor"]),
+              help="Whose format to answer in.")
+def hook_cmd(agent: str) -> None:
+    """Read a coding agent's tool call from stdin and answer allow, ask or deny.
 
-    This is the enforcement primitive — the harness-layer gate that
-    turns Engram from advice into blocking safety. Not normally invoked
-    directly; instead, install it into Claude Code with:
-
-        engram hook-install --target claude-code
+    Agents call this before each shell command. `engram hook-install` sets that up.
 
     \b
+    For Claude Code:
     allow  exit 0, no output
     ask    exit 0, JSON on stdout (Claude Code asks you first)
     deny   exit 2, reasons on stderr (Claude Code refuses the call)
 
-    Override: start Claude Code with ENGRAM_HOOK_ALLOW=red (logged).
+    Override: start the agent with ENGRAM_HOOK_ALLOW=red (logged).
     Strict mode: ENGRAM_HOOK_STRICT=1 denies when Engram itself fails.
     """
     from engram.hook.main import run
-    sys.exit(run())
+    sys.exit(run(agent))
+
+
+_AGENTS = ["claude-code", "codex", "copilot", "cursor"]
 
 
 @cli.command(name="hook-install")
-@click.option("--target", default="claude-code",
-              type=click.Choice(["claude-code"]),
-              show_default=True,
-              help="Agent harness to install the hook into.")
-@click.option("--dry-run", is_flag=True, default=False,
-              help="Show what would change without writing.")
+@click.option("--target", default="all", show_default=True, type=click.Choice([*_AGENTS, "all"]),
+              help="Which coding agent. 'all' means every one found on this machine.")
+@click.option("--dry-run", is_flag=True, help="Show what would change without writing.")
 def hook_install_cmd(target: str, dry_run: bool) -> None:
-    """Install the Engram PreToolUse hook into an agent harness.
+    """Have your coding agents check every shell command with Engram first.
 
-    Mirrors `engram mcp install`: idempotent JSON merge. Only touches the
-    `hooks.PreToolUse` matcher entry for engram; other entries are left
-    alone.
-
-    After install, every `Bash` tool call in Claude Code is intercepted by
-    `engram hook` and gated by blast_radius.
+    Adds one hook to each agent's own settings, leaves the rest of the file alone, and then
+    starts the hook once to see that it really stops a production delete.
+    Running it again changes nothing.
     """
-    from engram.hook.installer import install_hook
-    result = install_hook(target, dry_run=dry_run)
-    if "error" in result:
-        console.print(f"[red]{result['error']}[/red]")
+    from engram.hook.installer import agents, install_hook, test_hook
+    from engram.output.readable import short
+    from engram.ui import say
+
+    known = agents()
+    chosen = [n for n in _AGENTS if known[n].found()] if target == "all" else [target]
+    if not chosen:
+        say("No coding agent found on this machine. Name one: ",
+            ("engram hook-install --target claude-code", "bold"))
         sys.exit(1)
-    verb = "would " if dry_run else ""
-    console.print(
-        f"[green]{result['action']}[/green] ({verb}wrote): "
-        f"{result['config_path']}"
-    )
-    console.print(f"  matcher: {result.get('matcher_summary', '?')}")
-    if dry_run:
-        console.print("\n[dim]Re-run without --dry-run to actually write.[/dim]")
-    else:
-        console.print(
-            "\n[bold]Done.[/bold] Restart Claude Code so it picks up the hook.\n"
-            "Undo with: [bold]engram hook-uninstall[/bold]"
-        )
+    failed = False
+    for name in chosen:
+        label = f"{known[name].label:<12} "
+        result = install_hook(name, dry_run=dry_run)
+        if "error" in result:
+            say((label, "bold"), (result["error"], "red"))
+            failed = True
+            continue
+        where = short(result["config_path"])
+        if dry_run:
+            say((label, "bold"), f"{'no change' if result['action'] == 'unchanged' else 'would change'}"
+                f": {where}")
+            continue
+        problem = test_hook(name)
+        if problem:
+            failed = True
+            say((label, "bold"), ("added, but it does not start: ", "red"), problem)
+            continue
+        say((label, "bold"), ("on", "bold green"), f"  {where}  (tested: it stops a production delete)")
+        say(f"{'':<13}{known[name].after}")
+    if not dry_run:
+        say("\nUndo: ", ("engram hook-uninstall", "bold"), "   What it stopped: ", ("engram log", "bold"))
+    sys.exit(1 if failed else 0)
 
 
 @cli.command(name="hook-uninstall")
-@click.option("--target", default="claude-code", type=click.Choice(["claude-code"]),
-              show_default=True)
+@click.option("--target", default="all", show_default=True, type=click.Choice([*_AGENTS, "all"]))
 def hook_uninstall_cmd(target: str) -> None:
-    """Remove the Engram PreToolUse hook. Other hooks are left alone."""
-    from engram.hook.installer import uninstall_hook
-    result = uninstall_hook(target)
-    if "error" in result:
-        console.print(f"[red]{result['error']}[/red]")
-        sys.exit(1)
-    console.print(f"[green]{result['action']}[/green]: {result['config_path']}")
+    """Remove Engram's hook from your coding agents. Other hooks are left alone."""
+    from engram.hook.installer import agents, uninstall_hook
+    from engram.output.readable import short
+    from engram.ui import say
+
+    failed = removed = False
+    for name in _AGENTS if target == "all" else [target]:
+        result = uninstall_hook(name)
+        if "error" in result:
+            failed = True
+            say((result["error"], "red"))
+        elif result["action"] == "removed":
+            removed = True
+            say(f"Removed from {agents()[name].label}: {short(result['config_path'])}")
+    if not removed and not failed:
+        say("Nothing to remove: no coding agent has Engram's hook.")
+    sys.exit(1 if failed else 0)
 
 
 @cli.command()
 def diagnose() -> None:
-    """Quick diagnostic: where's the DB, what does it know, what's missing."""
+    """Check that everything is connected and really works."""
+    from engram.hook.installer import agents, hook_state
+    from engram.output.readable import graph_summary, short
+    from engram.ui import count, say
+
     cfg = load_config()
-    exists = cfg.db_path.exists()
-    console.print(f"  Database:    {cfg.db_path}  ({'exists' if exists else 'not created yet'})",
-                  soft_wrap=True)
+    good, bad = ("ok ", "green"), ("!! ", "bold yellow")
+    problems = 0
+
+    def line(ok: bool, *parts) -> None:
+        nonlocal problems
+        problems += not ok
+        say(good if ok else bad, *parts)
+
+    known = agents()
+    present = [n for n in _AGENTS if known[n].found()]
+    if not present:
+        line(False, "No coding agent found on this machine.")
+    for name in present:
+        state = hook_state(name)
+        line(not state, f"{known[name].label}: ", state or
+             ("installed, and runs once you have trusted it in Codex under /hooks" if name == "codex"
+              else "every shell command is checked"))
     if not cfg.watch_paths:
-        console.print("  Watch paths: none. Add one with `engram init --path DIR`.")
+        line(False, "No folder to index. Run ", ("engram init --path DIR", "bold"))
     for p in cfg.watch_paths:
-        console.print(f"  Watch path:  {p}{'' if p.is_dir() else '  [red](missing)[/red]'}",
-                      soft_wrap=True)
-    if exists:
-        from engram.graph import graph_stats
+        line(p.is_dir(), f"Watching {short(str(p))}", "" if p.is_dir() else "  (missing)")
+    if not cfg.db_path.exists():
+        line(False, "Nothing indexed yet, so commands are judged by names and paths only.")
+    else:
         conn = open_db(cfg)
-        nonzero = {k: v for k, v in graph_stats(conn).items() if v}
-        console.print(f"  Graph:       {nonzero or 'empty. Run `engram index`.'}")
-        row = conn.execute("SELECT max(last_indexed) FROM project").fetchone()
-        if row[0]:
-            console.print(f"  Indexed:     {row[0]}")
+        when = conn.execute("SELECT max(last_indexed) FROM project").fetchone()[0]
+        line(bool(when), f"Last indexed {str(when)[:16].replace('T', ' ')} UTC" if when
+             else "The index is empty. Run `engram index`.")
+        for name, value in graph_summary(conn) if when else ():
+            say(f"   {name + ':':<11} {value}")
+    say(f"   Database:   {short(str(cfg.db_path))}")
+    say()
+    say(("Everything works.", "bold green") if not problems else
+        (f"{count(problems, 'thing')} to look at above.", "bold yellow"))
+    sys.exit(1 if problems else 0)
 
 
 @cli.command(name="import-cloud")
@@ -831,7 +946,7 @@ def diagnose() -> None:
               help="AWS profile, GCP project or Azure subscription.  [default: the CLI's own]")
 def import_cloud(provider: str, kinds: str | None, region: str | None,
                  profile: str | None) -> None:
-    """Discover click-ops cloud resources via the provider CLI.
+    """Add what is live in AWS, Google Cloud or Azure, through your own CLI.
 
     Closes the gap for resources that were created in the cloud console
     and never described in IaC. Engram never authenticates to your cloud;
@@ -932,7 +1047,7 @@ def _finish_import(conn, stats, title: str, advice: str) -> None:
               help="Comma-separated kinds, such as Deployment,svc,ingresses.  [default: all 21]")
 def import_cluster(context: str | None, namespace: str | None,
                    kinds: str | None) -> None:
-    """Discover the live state of a Kubernetes cluster via kubectl.
+    """Add what is live in a Kubernetes cluster, through kubectl.
 
     Resources discovered here merge naturally with resources extracted from
     YAML manifests — same (kind, name, namespace) tuple. Useful for clusters
@@ -962,7 +1077,7 @@ def import_cluster(context: str | None, namespace: str | None,
 
 @cli.group()
 def mcp() -> None:
-    """Manage the MCP-server install in Claude Code / Cursor / Cline / Codex."""
+    """Let Claude Code, Cursor, Cline or Codex ask Engram questions (MCP)."""
 
 
 @mcp.command("install")

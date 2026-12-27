@@ -16,9 +16,11 @@ import os
 import re
 from typing import Callable
 
-from engram.hook import datastores
+from engram.hook import clouds, datastores, machines
+from engram.hook.ambient import docker_is_local
 from engram.hook.intent import (
-    DESTRUCTIVE, MUTATING, READ, CommandIntent, _is_dry_run, _none, _parse_args, _paths,
+    DESTRUCTIVE, MUTATING, READ, CommandIntent, _inner_destructive, _is_dry_run, _none, _parse_args,
+    _paths,
 )
 from engram.hook.shell import ShellParseError, SimpleCommand, basename, parse
 from engram.host import local_path
@@ -240,19 +242,6 @@ def _kubectl(cmd: SimpleCommand) -> CommandIntent:
                          uses_kube=verb not in ("kustomize", "build"))
 
 
-def _inner_destructive(argv: list[str]) -> str:
-    """The destructive command run inside a container, if there is one."""
-    if not argv:
-        return ""
-    if basename(argv[0]) in ("sh", "bash", "ash") and len(argv) > 2:
-        text = argv[-1]
-    else:
-        text = " ".join(argv)
-    m = re.search(r"\brm\s+-\w*[rRf]\w*|\bdrop\s+(?:database|table|schema)\b|\btruncate\s+table\b"
-                  r"|\bflushall\b|\bflushdb\b|\bdropDatabase\b|\bdropdb\b|\bmkfs\b", text, re.I)
-    return m[0] if m else ""
-
-
 _HELM_VALUED = frozenset({
     "-n", "--namespace", "--kube-context", "--kubeconfig", "-f", "--values", "--set",
     "--set-string", "--set-file", "--set-json", "--version", "--timeout", "--repo", "--username",
@@ -327,7 +316,8 @@ def _docker(cmd: SimpleCommand) -> CommandIntent:
     hints = [h for h in (top.first("-H", "--host"), top.first("-c", "--context"),
                          cmd.env.get("DOCKER_HOST", ""), cmd.env.get("DOCKER_CONTEXT", "")) if h]
     if rest[0] == "compose":
-        intent = _docker_compose(SimpleCommand(["docker-compose", *rest[1:]], cmd.env, cmd.cwd))
+        intent = _docker_compose(SimpleCommand(["docker-compose", *rest[1:]], cmd.env, cmd.cwd),
+                                 top.first("-H", "--host"), top.first("-c", "--context"))
         intent.hints += hints
         return intent
 
@@ -371,7 +361,7 @@ _COMPOSE_MUTATING = frozenset({"up", "start", "stop", "restart", "kill", "create
                                "pause", "unpause", "run", "push", "watch"})
 
 
-def _docker_compose(cmd: SimpleCommand) -> CommandIntent:
+def _docker_compose(cmd: SimpleCommand, host: str = "", context: str = "") -> CommandIntent:
     a = _parse_args(cmd.argv[1:], _COMPOSE_VALUED)
     if not a.positional:
         return _none("bare docker-compose")
@@ -394,157 +384,13 @@ def _docker_compose(cmd: SimpleCommand) -> CommandIntent:
     where = (_paths(cmd, [a.first("--project-directory")]) or [cmd.cwd])[0]
     hints = [*files, a.first("-p", "--project-name"), a.first("--env-file"),
              a.first("--context"), a.first("-H", "--host"), a.first("--profile")]
+    restorable = sub in ("down", "rm") and not a.has("-v", "--volumes") and docker_is_local(
+        host or a.first("-H", "--host") or cmd.env.get("DOCKER_HOST", ""),
+        context or a.first("--context") or cmd.env.get("DOCKER_CONTEXT", ""))
     return CommandIntent(op, targets[0] if targets else "", True, op, op_class=cls,
+                         restorable=restorable,
                          targets=targets, cwd=where, directory_scoped=not targets and not files,
                          paths=[] if targets else _paths(cmd, files), hints=[h for h in hints if h])
-
-
-# ---------------------------------------------------------------------------
-# Cloud CLIs
-# ---------------------------------------------------------------------------
-
-_AWS_GLOBAL_VALUED = frozenset({
-    "--profile", "--region", "--endpoint-url", "--output", "--query", "--color", "--ca-bundle",
-    "--cli-read-timeout", "--cli-connect-timeout", "--cli-binary-format",
-})
-_AWS_IDENTIFIER_FLAGS = (
-    "--db-instance-identifier", "--db-cluster-identifier", "--global-cluster-identifier",
-    "--db-snapshot-identifier", "--bucket", "--bucket-name", "--cluster-name", "--cluster",
-    "--clusters", "--cluster-identifier", "--cluster-id", "--cache-cluster-id",
-    "--replication-group-id", "--serverless-cache-name", "--nodegroup-name", "--service",
-    "--services", "--instance-id", "--instance-ids", "--function-name", "--stack-name",
-    "--role-name", "--policy-name", "--policy-arn", "--user-name", "--group-name",
-    "--load-balancer-arn", "--load-balancer-name", "--target-group-arn", "--volume-id",
-    "--volume-ids", "--snapshot-id", "--queue-url", "--topic-arn", "--table-name", "--secret-id",
-    "--repository-name", "--key-id", "--alias-name", "--certificate-arn", "--user-pool-id",
-    "--stream-name", "--domain-name", "--distribution-id", "--rest-api-id", "--api-id",
-    "--state-machine-arn", "--rule-name", "--auto-scaling-group-name", "--launch-template-id",
-    "--launch-template-name", "--vpc-id", "--subnet-id", "--group-id", "--route-table-id",
-    "--nat-gateway-id", "--hosted-zone-id", "--log-group-name", "--file-system-id",
-    "--backup-vault-name", "--delivery-stream-name", "--resource-arn", "--arn", "--name", "--names",
-    "--id", "--key",
-)
-_AWS_READ = ("describe", "get", "list", "ls", "head", "wait", "lookup", "search", "estimate",
-             "preview", "scan", "query", "filter", "batch-get", "select", "tail", "presign",
-             "validate", "simulate", "help", "decode", "verify", "download", "start-query",
-             "test", "check", "detect", "view", "login", "logout", "assume-role", "configure")
-_AWS_DESTRUCTIVE = ("delete", "terminate", "remove", "destroy", "purge", "deregister", "revoke",
-                    "schedule-key-deletion", "release", "batch-delete", "disable-key", "rb", "rm",
-                    "cancel-key", "reset", "abort", "force-delete", "drop", "disassociate",
-                    "detach")
-
-
-def _verb_match(action: str, verbs: tuple[str, ...]) -> bool:
-    return any(action == v or action.startswith(v + "-") for v in verbs)
-
-
-def _aws(cmd: SimpleCommand) -> CommandIntent:
-    a = _parse_args(cmd.argv[1:], _AWS_GLOBAL_VALUED, greedy=frozenset(_AWS_IDENTIFIER_FLAGS),
-                    all_valued=True)
-    if len(a.positional) < 2:
-        return _none("incomplete aws command")
-    service, action = a.positional[0].lower(), a.positional[1].lower()
-    op = f"aws {service} {action}"
-    targets = a.get(*_AWS_IDENTIFIER_FLAGS)
-
-    if service in ("configure", "sso", "help") or \
-            (service, action) in (("eks", "update-kubeconfig"), ("sts", "assume-role")):
-        cls = READ                         # changes local files or issues a login only
-    elif _verb_match(action, _AWS_DESTRUCTIVE):
-        cls = DESTRUCTIVE
-    elif _verb_match(action, _AWS_READ):
-        cls = READ
-    else:
-        cls = MUTATING
-
-    if service in ("s3", "s3api"):
-        uris = [p for p in a.positional[2:] if p.startswith("s3://")]
-        targets = [u[5:].split("/", 1)[0] for u in uris] or targets
-        if action == "sync" and a.has("--delete"):
-            op, cls = "aws s3 sync --delete", DESTRUCTIVE
-            targets = targets[-1:]         # only the destination loses objects
-        elif action in ("cp", "sync") and not a.positional[-1].startswith("s3://"):
-            cls = READ                     # downloading
-        elif action == "mv":
-            cls = DESTRUCTIVE
-    elif action == "update-service" and a.first("--desired-count") == "0":
-        cls = DESTRUCTIVE
-    if _is_dry_run(a) or a.has("--generate-cli-skeleton"):
-        cls = READ
-
-    hints = [h for h in (a.first("--profile"), cmd.env.get("AWS_PROFILE", "")) if h]
-    return CommandIntent(op, targets[0] if targets else "", True,
-                         f"aws {service} {action} on {targets[0] if targets else '?'}",
-                         op_class=cls, targets=targets, cwd=cmd.cwd, hints=hints)
-
-
-_DESTRUCTIVE_VERBS = frozenset({
-    "delete", "destroy", "remove", "rm", "terminate", "drop", "uninstall", "purge", "wipe",
-    "erase", "teardown", "undeploy", "down", "nuke", "rb",
-})
-_READ_VERBS = frozenset({
-    "get", "list", "ls", "describe", "show", "view", "status", "info", "version", "help", "logs",
-    "log", "read", "tail", "diff", "history", "config", "auth", "login", "logout", "print",
-    "validate", "lint", "whoami", "ps", "top", "explain", "search", "cat", "stat", "du", "query",
-    "wait", "browse", "ssh", "doctor", "docs", "open", "export", "find", "interactive", "account",
-})
-_MUTATING_VERBS = frozenset({
-    "create", "update", "apply", "deploy", "modify", "set", "patch", "start", "stop", "restart",
-    "scale", "add", "resize", "rollback", "sync", "upgrade", "promote", "import", "reset",
-    "deallocate", "failover", "restore", "suspend", "resume", "run", "cp", "mv", "mb", "up",
-    "enable", "disable", "replace", "rolling-update", "submit", "launch", "put", "edit",
-})
-_CLOUD_VALUED = frozenset({
-    "-g", "--resource-group", "-n", "--name", "-p", "-r", "-l", "--id", "--ids", "-s", "-a", "-c",
-    "--cluster", "--app", "--subscription", "--project", "--zone", "--region", "--location",
-    "--instance", "--account-name", "--vault-name", "--server", "--format", "--filter", "--query",
-    "-o", "--output", "--context", "--configuration", "--account", "-f", "--config-file",
-    "--namespace", "--namespace-name", "--state", "--limit", "--sort-by",
-})
-_CLOUD_TARGET_FLAGS = ("--name", "-n", "--id", "--ids", "--cluster", "--app", "-a",
-                       "--vault-name", "--account-name", "--resource-group", "-g")
-
-
-def _generic(cmd: SimpleCommand) -> CommandIntent:
-    """gcloud / az / doctl / eksctl / ...: <cli> <group...> <verb> [target] [flags]."""
-    tool = cmd.argv[0]
-    # For the storage tools -r means "recursive"; elsewhere it takes a value.
-    storage = tool in ("gsutil", "bq") or "storage" in cmd.argv[1:3]
-    a = _parse_args(cmd.argv[1:], _CLOUD_VALUED - {"-r", "-a", "-f", "-n"} if storage
-                    else _CLOUD_VALUED)
-    words = a.positional
-    if not words:
-        return _none(f"bare {tool}")
-    at, cls = -1, ""
-    for i, word in enumerate(words):
-        w = word.lower()
-        head = w.split("-", 1)[0]
-        # `remove-iam-policy-binding` and `get-credentials` carry their verb in front.
-        for verbs, name in ((_DESTRUCTIVE_VERBS, DESTRUCTIVE), (_READ_VERBS, READ),
-                            (_MUTATING_VERBS, MUTATING)):
-            if w in verbs or (head != w and head in verbs):
-                at, cls = i, name
-                break
-        # `config`, `account`, `logs` are also group names: keep looking for a verb.
-        if at >= 0 and not (cls == READ and i == 0 and len(words) > 1):
-            break
-    if at < 0:
-        return _none(f"no known verb in {tool} command")
-    op = " ".join([tool, *words[:at + 1]])
-    positional = words[at + 1:]
-    # `eksctl delete cluster --name prod`: the flag names it, the word is only its type.
-    targets = [*a.get(*_CLOUD_TARGET_FLAGS)[:1], *positional]
-    targets = [re.sub(r"^(?:gs|s3)://([^/]+).*", r"\1", t) for t in targets]
-    if words[0] in ("config", "auth", "account", "login") and tool in ("gcloud", "az", "doctl"):
-        cls = READ                         # local client settings
-    if _is_dry_run(a):
-        cls = READ
-    hints = [*a.get("--project", "--subscription", "--context", "--configuration", "--account",
-                    "-g", "--resource-group", "--cluster", "--app", "-a", "-f", "--config-file"),
-             *(cmd.env.get(k, "") for k in ("CLOUDSDK_CORE_PROJECT", "AWS_PROFILE"))]
-    return CommandIntent(op, targets[0] if targets else "", True,
-                         f"{tool} {words[at]} on {targets[0] if targets else '?'}",
-                         op_class=cls, targets=targets, cwd=cmd.cwd, hints=[h for h in hints if h])
 
 
 # ---------------------------------------------------------------------------
@@ -566,36 +412,6 @@ def _engram(cmd: SimpleCommand) -> CommandIntent:
     return CommandIntent(f"engram {sub}", "Engram's safety hook" if sub == "hook-uninstall" else
                          "Engram's database", True, "engram", op_class=DESTRUCTIVE, cwd=cmd.cwd,
                          precise=False)
-
-
-# Hosting and data CLIs where only deletion is worth a question. Extra words that delete:
-_HOSTING: dict[str, tuple[str, ...]] = {
-    **dict.fromkeys((
-        "vercel", "vc", "netlify", "firebase", "supabase", "neonctl", "neon", "serverless", "sls",
-        "sst", "consul", "wrangler", "turso", "pscale", "linode-cli", "hcloud", "oci", "scw",
-        "vultr-cli", "civo", "atlas", "confluent", "avn", "eb", "copilot", "sam", "amplify",
-        "zappa", "istioctl", "linkerd", "cilium", "upstash", "render", "influx"), ()),
-    "heroku": ("reset",), "vault": ("disable",), "etcdctl": ("del",), "nomad": ("stop",),
-    "talosctl": ("reset",), "kubeadm": ("reset",), "rclone": ("sync", "deletefile"), "mc": (),
-}
-
-
-def _hosting(cmd: SimpleCommand) -> CommandIntent:
-    tool, extra = cmd.argv[0], _HOSTING[cmd.argv[0]]
-    # `heroku pg:reset` and `netlify sites:delete` join group and verb with a colon.
-    words = [w for i, t in enumerate(cmd.argv[1:]) for w in
-             (t.split(":") if i == 0 and re.fullmatch(r"[a-z]+(:[a-z-]+)+", t) else [t])]
-    plain = [w for w in words if not w.startswith("-")]
-    a = _parse_args(words, _CLOUD_VALUED | {"--stage", "-e", "--env", "--environment"})
-    sql = datastores.sql_danger("; ".join(words))
-    at = next((i for i, w in enumerate(plain[:4]) if w in _DESTRUCTIVE_VERBS or w in extra), -1)
-    if "--local" in words or _is_dry_run(a) or (at < 0 and not sql):
-        return _none(f"{tool} without a delete")
-    op = f"{tool}: {sql}" if sql else " ".join([tool, *plain[:at + 1]])
-    names = [*a.get(*_CLOUD_TARGET_FLAGS)[:1], *(plain[at + 1:at + 2] if at >= 0 else [])]
-    hints = a.get("--stage", "-s", "-e", "--env", "--environment", "--project", "-a", "--app")
-    return CommandIntent(op, names[0] if names else "", True, op, op_class=DESTRUCTIVE,
-                         targets=names, cwd=cmd.cwd, hints=hints)
 
 
 def _ansible(cmd: SimpleCommand) -> CommandIntent:
@@ -678,16 +494,11 @@ _HANDLERS: dict[str, Callable[[SimpleCommand], CommandIntent]] = {
     "helm": _helm, "helmfile": _helm,
     "docker": _docker, "podman": _docker, "nerdctl": _docker,
     "docker-compose": _docker_compose, "podman-compose": _docker_compose,
-    "aws": _aws, "awslocal": lambda _cmd: _none("localstack"),
-    "gcloud": _generic, "az": _generic, "azure": _generic, "doctl": _generic,
-    "ibmcloud": _generic, "eksctl": _generic, "kops": _generic, "argocd": _generic,
-    "flux": _generic, "velero": _generic, "bq": _generic, "fly": _generic, "flyctl": _generic,
-    "railway": _generic, "gsutil": _generic,
     "ansible": _ansible, "ansible-playbook": _ansible,
     "make": _task_runner, "just": _task_runner, "task": _task_runner, "npm": _task_runner,
     "pnpm": _task_runner, "yarn": _task_runner, "bun": _task_runner,
     "rm": _rm, "find": _find, "engram": _engram,
-    **dict.fromkeys(_HOSTING, _hosting), **datastores.HANDLERS,
+    **clouds.HANDLERS, **datastores.HANDLERS, **machines.HANDLERS,
 }
 
 # Used only when the string cannot be parsed as shell.
@@ -717,7 +528,7 @@ def classify_all(command: str, cwd: str = "") -> list[CommandIntent]:
     out = []
     for cmd in commands:
         handler = _HANDLERS.get(cmd.argv[0])
-        if handler is None:
+        if handler is None or "--help" in cmd.argv or cmd.argv[-1] in ("-h", "help"):
             continue
         intent = handler(cmd)
         if not intent.is_infra_command:
@@ -726,6 +537,7 @@ def classify_all(command: str, cwd: str = "") -> list[CommandIntent]:
             intent.rationale += f" (via {cmd.via})"
             if cmd.via.startswith("ssh "):
                 intent.hints.append(cmd.via[4:])
+                intent.restorable = False      # on someone's server, "down" is an outage
                 if intent.operation.startswith("rm"):
                     if all(re.match(r"/(?:var/)?tmp/.", t) for t in intent.targets):
                         continue

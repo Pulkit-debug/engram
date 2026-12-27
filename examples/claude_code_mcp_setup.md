@@ -2,8 +2,8 @@
 
 ```bash
 pipx install engram-devops
-engram init --path ~/projects            # index your repos
-engram hook-install                      # check commands before they run
+engram init --path ~/code                # index your repos
+engram hook-install --target claude-code # check commands before they run
 engram mcp install --target claude-code  # let Claude ask questions
 ```
 
@@ -23,6 +23,8 @@ tool on Windows:
 
 Only destroying something in production is blocked. If you do want to run it, run it yourself in a
 terminal, or restart Claude Code with `ENGRAM_HOOK_ALLOW=red`; each use of that is recorded.
+`engram log` lists what was stopped, asked or let through, and `engram diagnose` checks that the
+hook really works.
 
 If Engram itself fails, destructive commands become a question and everything else runs. Start
 Claude Code with `ENGRAM_HOOK_STRICT=1` to refuse instead.
