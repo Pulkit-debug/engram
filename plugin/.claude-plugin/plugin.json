@@ -1,0 +1,10 @@
+{
+  "name": "engram",
+  "version": "0.5.0",
+  "description": "Checks what an infrastructure command would destroy before Claude runs it. Local index of Terraform, Kubernetes, Helm and Compose files.",
+  "author": { "name": "Pulkit Verma" },
+  "homepage": "https://github.com/Pulkit-debug/engram",
+  "repository": "https://github.com/Pulkit-debug/engram",
+  "license": "MIT",
+  "keywords": ["devops", "terraform", "kubernetes", "helm", "blast-radius", "safety"]
+}

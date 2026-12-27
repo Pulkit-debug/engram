@@ -1,31 +1,17 @@
-"""Allowlist of Terraform resource types that support `tags = { ... }` blocks.
+"""Terraform resource types that take a map of tags (AWS, Azure) or labels (GCP).
 
-Why an allowlist (not a denylist): a small set of canonical resources covers
-~95% of what DevOps engineers care about, and the cost of *adding* tags to a
-resource that doesn't support them is concrete — `terraform plan` fails. The
-cost of *missing* tags on an unknown resource is small — the user can re-run
-with `--include-types` or open a PR.
-
-Sources:
-  * HashiCorp AWS provider docs: types with the `tags` argument
-  * HashiCorp AzureRM provider docs: types with the `tags` argument
-  * HashiCorp Google provider docs: types with `labels` (we map both)
-
-This list is intentionally NOT exhaustive — only the 80ish types that
-genuinely show up in DevOps Terraform repos. Maintainers can extend at any
-time without breaking compatibility.
+An allowlist, because the two mistakes are not equal: adding `tags` to a type that
+does not accept it makes `terraform plan` fail, while missing a type only means it
+is reported as skipped. Every entry was checked against the provider's own docs.
+Types where changing a tag replaces the resource are left out as well.
 """
 
 from __future__ import annotations
 
 
-# AWS resources that accept `tags`. (Compiled from the AWS provider docs;
-# the *_attachment, *_association, *_policy variants are deliberately excluded
-# because they do NOT accept tags — adding them breaks `terraform plan`.)
 _AWS_TAGGABLE = frozenset({
     # Compute
-    "aws_instance", "aws_launch_template", "aws_launch_configuration",
-    "aws_autoscaling_group", "aws_spot_instance_request", "aws_ami",
+    "aws_instance", "aws_launch_template", "aws_spot_instance_request", "aws_ami",
     "aws_ebs_volume", "aws_ebs_snapshot", "aws_key_pair",
 
     # Networking
@@ -47,7 +33,7 @@ _AWS_TAGGABLE = frozenset({
     # Containers / serverless
     "aws_ecs_cluster", "aws_ecs_service", "aws_ecs_task_definition",
     "aws_eks_cluster", "aws_eks_node_group", "aws_eks_fargate_profile",
-    "aws_lambda_function", "aws_lambda_layer_version",
+    "aws_lambda_function",
     "aws_ecr_repository", "aws_ecrpublic_repository",
 
     # Storage
@@ -71,7 +57,7 @@ _AWS_TAGGABLE = frozenset({
 
     # Monitoring / logging
     "aws_cloudwatch_log_group", "aws_cloudwatch_metric_alarm",
-    "aws_cloudwatch_dashboard", "aws_cloudtrail",
+    "aws_cloudtrail",
 
     # Security / KMS
     "aws_kms_key", "aws_acm_certificate", "aws_secretsmanager_secret",
@@ -85,9 +71,7 @@ _AWS_TAGGABLE = frozenset({
 })
 
 
-# AWS resource patterns that are DEFINITELY untaggable.
-# We hold these as a separate denylist for explicit logging (so users know
-# why a resource was skipped).
+# Known not to accept `tags`. Listed only so the skip message can say why.
 _AWS_UNTAGGABLE = frozenset({
     # *_attachment / *_association — link resources, never taggable.
     "aws_iam_role_policy_attachment", "aws_iam_user_policy_attachment",
@@ -100,21 +84,21 @@ _AWS_UNTAGGABLE = frozenset({
     "aws_s3_bucket_lifecycle_configuration", "aws_s3_bucket_acl",
     "aws_s3_bucket_logging", "aws_s3_bucket_website_configuration",
     "aws_s3_bucket_cors_configuration", "aws_s3_bucket_notification",
-    "aws_lambda_permission", "aws_lambda_event_source_mapping",
+    "aws_lambda_permission", "aws_lambda_layer_version",
+    "aws_cloudwatch_dashboard", "aws_launch_configuration",
     "aws_route", "aws_route53_record",
-    "aws_eks_cluster_auth", "aws_lb_listener_rule", "aws_lb_listener",
+    "aws_eks_cluster_auth",
     "aws_autoscaling_attachment", "aws_autoscaling_policy",
     "aws_ecs_account_setting_default",
 })
 
 
-# AzureRM resources that accept `tags`. (Most do; common subset listed.)
 _AZURERM_TAGGABLE = frozenset({
-    "azurerm_resource_group", "azurerm_virtual_network", "azurerm_subnet",
+    "azurerm_resource_group", "azurerm_virtual_network",
     "azurerm_network_security_group", "azurerm_public_ip", "azurerm_lb",
     "azurerm_virtual_machine", "azurerm_linux_virtual_machine",
     "azurerm_windows_virtual_machine", "azurerm_managed_disk",
-    "azurerm_storage_account", "azurerm_storage_container",
+    "azurerm_storage_account",
     "azurerm_key_vault", "azurerm_key_vault_secret",
     "azurerm_postgresql_server", "azurerm_mysql_server",
     "azurerm_mssql_server", "azurerm_cosmosdb_account",
@@ -126,74 +110,55 @@ _AZURERM_TAGGABLE = frozenset({
 })
 
 
-# Google Cloud resources that accept `labels` (we treat as the tag analog).
+# Google Cloud resources whose top-level `labels` can change in place.
 _GCP_LABELABLE = frozenset({
-    "google_compute_instance", "google_compute_instance_template",
-    "google_compute_disk", "google_compute_image", "google_compute_network",
-    "google_compute_subnetwork", "google_compute_router",
-    "google_compute_forwarding_rule", "google_compute_global_forwarding_rule",
-    "google_compute_address", "google_compute_global_address",
+    "google_compute_instance", "google_compute_disk", "google_compute_image",
     "google_storage_bucket", "google_bigquery_table", "google_bigquery_dataset",
     "google_pubsub_topic", "google_pubsub_subscription",
-    "google_sql_database_instance", "google_redis_instance",
-    "google_container_cluster", "google_container_node_pool",
-    "google_cloud_run_service", "google_cloudfunctions_function",
+    "google_redis_instance", "google_cloudfunctions_function",
     "google_kms_crypto_key", "google_secret_manager_secret",
-    "google_dataproc_cluster", "google_dataflow_job",
+    "google_dataproc_cluster",
 })
+# GKE calls the same thing something else.
+_GCP_RESOURCE_LABELS = frozenset({"google_container_cluster"})
 
 
-# Engram-specific patterns to ALWAYS skip:
-#   * `data.*` references (not resources)
-#   * variables / outputs / locals / module references
-#   * data sources
+# Not resources at all.
 _NEVER_TAG_PREFIXES = (
     "data.", "var.", "local.", "module.", "each.", "count.",
-    "tf:data:", "tf:variable:", "tf:output:", "tf:module:",
+    "data:", "variable:", "output:", "module:",
 )
 
 
 def is_taggable(resource_kind: str) -> tuple[bool, str]:
-    """Check whether a Terraform resource kind supports tags/labels.
-
-    Returns (is_taggable, reason). Reason is human-readable, used for logging.
-
-    Args:
-        resource_kind: Engram resource kind like 'tf:aws_db_instance' or
-                       'tf:azurerm_storage_account'. The 'tf:' prefix is
-                       stripped before lookup.
-    """
+    """Return (is_taggable, reason) for a graph kind like `tf:aws_db_instance`."""
     if not resource_kind or not resource_kind.startswith("tf:"):
         return False, f"not a Terraform resource: {resource_kind}"
 
     tf_type = resource_kind[3:]
 
-    # Engram-specific patterns we never tag.
-    for prefix in _NEVER_TAG_PREFIXES:
-        if tf_type.startswith(prefix):
-            return False, f"non-resource construct: {tf_type}"
+    if tf_type == "module" or tf_type.startswith(_NEVER_TAG_PREFIXES):
+        return False, f"non-resource construct: {tf_type}"
 
-    # Known-untaggable AWS resources.
+    if tf_type == "aws_autoscaling_group":
+        return False, "aws_autoscaling_group uses `tag` blocks, not a `tags` map"
     if tf_type in _AWS_UNTAGGABLE:
         return False, f"{tf_type} does not accept tags (terraform plan would fail)"
 
-    # Allowlists by provider.
     if tf_type in _AWS_TAGGABLE:
         return True, "aws-taggable"
     if tf_type in _AZURERM_TAGGABLE:
         return True, "azurerm-taggable"
-    if tf_type in _GCP_LABELABLE:
+    if tf_type in _GCP_LABELABLE or tf_type in _GCP_RESOURCE_LABELS:
         return True, "gcp-labelable"
-
-    # Unknown — default to skipping. Conservative.
-    return False, f"unknown resource type ({tf_type}); add to allowlist or use --include-types"
+    return False, f"unknown resource type ({tf_type}): not on the list of types known to accept tags"
 
 
 def tag_argument_for(resource_kind: str) -> str:
-    """Return the HCL argument name to use (`tags` for AWS/Azure, `labels` for GCP)."""
-    if not resource_kind.startswith("tf:"):
-        return "tags"
-    tf_type = resource_kind[3:]
+    """The HCL argument that holds the map: `tags`, `labels` or `resource_labels`."""
+    tf_type = resource_kind.removeprefix("tf:")
     if tf_type in _GCP_LABELABLE:
         return "labels"
+    if tf_type in _GCP_RESOURCE_LABELS:
+        return "resource_labels"
     return "tags"

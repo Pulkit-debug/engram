@@ -1,262 +1,175 @@
-"""infra_context: compressed cross-repo context for one service or file.
+"""infra_context: what one service, resource or file is, in a single answer.
 
-Replaces 5-10 raw file reads with one compact JSON payload. Five sections:
-
-  summary         — one-line overview (resource count, env, last modified)
-  resources       — every resource matching the target (across formats)
-  env_vars        — cross-file env vars referenced/defined by this service
-  dependencies    — 1-hop neighbors via DEPENDS_ON / USES / MOUNTS
-  recent_changes  — files touched in the last 7 days
-
-Token-budget compression strategy (in order, until size fits):
-
-  1. Drop `properties` from each resource (largest contributor).
-  2. Drop env_var values (keep names only).
-  3. Drop non-production-tier resources.
-  4. Truncate dependents and env_vars lists.
-  5. Truncate recent_changes.
-
-The budget is in *characters* (not tokens) because that's deterministic. We
-assume ~4 chars per token; the caller can tune.
+The answer fits the caller's token budget. Details go first (properties, then env
+values), then the longest lists are shortened from the end; `omitted` says what
+was left out. Production resources are listed first so they are the last to go.
 """
 
 from __future__ import annotations
 
-import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from engram.db import redact_properties
+from engram.graph import describe_node, get_user_annotations
+from engram.redact import redact_value
+
+from .respond import compact_node, compact_resource, fit, shorten, size
+from .targets import find, not_found
+
+# Claude Code moves results over 50,000 characters into a file.
+MIN_BUDGET, MAX_BUDGET = 150, 12_000
+BYTES_PER_TOKEN = 4
+
+_TIER_ORDER = {"red": 0, "orange": 1, "green": 2}
+_DEFINES = "('env_var', 'env_def')"
+_READS = "('env_ref', 'env_use')"
+_DEPENDS = ("DEPENDS_ON", "USES", "MOUNTS", "EXPOSES")
+# More rows than any budget can show.
+_ROW_LIMIT = 300
+
 
 def build_infra_context(
-    conn: sqlite3.Connection,
-    target: str,
-    token_budget: int = 2000,
+    conn: sqlite3.Connection, target: str, token_budget: int = 2000,
 ) -> dict[str, Any]:
-    """Build the structured payload. Returns a dict ready to json.dumps."""
-    from engram.graph import find_resource_by_name, find_resources_for_service
+    """Build the structured payload. Returns a dict ready to serialise."""
+    match = find(conn, target)
+    if not match:
+        answer = not_found(conn, target)
+        pointer = _other_tool(conn, target)
+        if pointer:
+            answer.update(message=pointer, hint=pointer)
+        return answer
 
-    resources = find_resource_by_name(conn, target)
-    if not resources:
-        resources = find_resources_for_service(conn, target)
+    resources = sorted(match.resources, key=lambda r: (
+        _TIER_ORDER.get(r["risk_tier"], 3), r["kind"], r["name"], r["file_path"]))
+    files = match.files
+    tiers = [r["risk_tier"] for r in resources] or [
+        r["risk_tier"] for r in _in_files(conn, "SELECT risk_tier FROM file WHERE path IN ({})", files)]
 
-    if not resources:
-        return {
-            "target": target,
-            "found": False,
-            "hint": "No matching resource or service found. Try `engram index` first, "
-                    "or check the spelling of the service name.",
-        }
+    omitted: dict[str, int] = {}
 
-    # Section: resources (compressed view).
-    resources_section = [
-        {
-            "kind": r["kind"],
-            "name": r["name"],
-            "namespace": r.get("namespace", ""),
-            "environment": r.get("environment", ""),
-            "risk_tier": r.get("risk_tier", "green"),
-            "file_path": r["file_path"],
-            "properties": r.get("properties", {}),
-        }
-        for r in resources
-    ]
+    def first(rows: list, name: str) -> list:
+        omitted[name] = len(rows) - _ROW_LIMIT
+        return rows[:_ROW_LIMIT]
 
-    # Section: env_vars (defs + refs touching any of these files).
-    file_paths = sorted({r["file_path"] for r in resources})
-    env_section = _env_vars_for_files(conn, file_paths)
-
-    # Section: dependencies (1-hop from these resources).
-    deps_section = _dependencies_for_resources(conn, [r["uid"] for r in resources])
-
-    # Section: recent_changes.
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
-    rc_rows = conn.execute(
-        """
-        SELECT path, modified_at FROM file
-        WHERE path IN ({})
-          AND modified_at >= ?
-        ORDER BY modified_at DESC
-        """.format(",".join("?" * len(file_paths))),
-        (*file_paths, cutoff),
-    ).fetchall() if file_paths else []
-    recent_changes = [{"path": r["path"], "modified_at": r["modified_at"]} for r in rc_rows]
-
-    # Section: summary.
-    envs = {r.get("environment", "") for r in resources if r.get("environment")}
-    tiers = {r.get("risk_tier", "green") for r in resources}
-    summary = {
-        "target": target,
-        "resource_count": len(resources),
-        "environments": sorted(e for e in envs if e),
-        "risk_tier": "red" if "red" in tiers else ("orange" if "orange" in tiers else "green"),
-        "formats": sorted({r["kind"].split(":", 1)[0] for r in resources}),
-        "file_count": len(file_paths),
-    }
+    listed = []
+    for r in first(resources, "resources"):
+        item = compact_resource(r)
+        annotations = get_user_annotations(conn, r["uid"])
+        if annotations:
+            item["annotations"] = annotations
+        properties = {k: v for k, v in redact_properties(r["properties"]).items()
+                      if v not in ("", None, [], {})}
+        if properties:
+            item["properties"] = properties
+        listed.append(item)
 
     payload: dict[str, Any] = {
         "target": target,
         "found": True,
-        "summary": summary,
-        "resources": resources_section,
-        "env_vars": env_section,
-        "dependencies": deps_section,
-        "recent_changes": recent_changes,
+        "summary": {
+            "matched_by": match.how,
+            "resource_count": len(resources),
+            "file_count": len(files),
+            "environments": sorted({r["environment"] for r in resources if r["environment"]}),
+            "risk_tier": min(tiers, key=lambda t: _TIER_ORDER.get(t, 3), default="green"),
+            "formats": sorted({r["kind"].split(":", 1)[0] for r in resources}),
+        },
+        "resources": listed,
+        "dependencies": first(_dependencies(conn, resources), "dependencies"),
+        "env_vars": {k: first(v, f"env_vars.{k}") for k, v in _env_vars(conn, files).items()},
+        "recent_changes": _recent_changes(conn, files),
     }
+    if not resources:
+        payload["files"] = first(files, "files")
+    budget = max(MIN_BUDGET, min(token_budget, MAX_BUDGET))
+    return _compress(payload, budget * BYTES_PER_TOKEN, omitted)
 
-    return _compress_to_budget(payload, token_budget * 4)
+
+def _other_tool(conn: sqlite3.Connection, target: str) -> str:
+    if conn.execute("SELECT 1 FROM technology WHERE name = lower(?)", (target,)).fetchone():
+        return (f"'{target}' is a technology, not a resource. "
+                f"Call dependents_of(\"{target}\") to see what uses it.")
+    if conn.execute(f"SELECT 1 FROM entity WHERE name = ? AND (entity_type IN {_DEFINES} OR "
+                    f"entity_type IN {_READS})", (target,)).fetchone():
+        return f"'{target}' is an environment variable. Call trace_env_var(\"{target}\")."
+    return ""
 
 
-def _env_vars_for_files(conn: sqlite3.Connection, file_paths: list[str]) -> dict[str, Any]:
-    """Collect env_var defs + env_ref usages for the given files, plus the
-    cross-file defs that match the refs' names."""
-    if not file_paths:
-        return {"defined": [], "referenced": [], "external_definitions": []}
+def _in_files(conn: sqlite3.Connection, sql: str, files: list[str]) -> list[sqlite3.Row]:
+    """Run a query with `IN ({})` over many files, below SQLite's parameter limit."""
+    rows: list[sqlite3.Row] = []
+    for i in range(0, len(files), 500):
+        chunk = files[i:i + 500]
+        rows += conn.execute(sql.format(",".join("?" * len(chunk))), chunk).fetchall()
+    return rows
 
-    placeholders = ",".join("?" * len(file_paths))
-    defined = conn.execute(
-        f"""
-        SELECT name, value, file_path FROM entity
-        WHERE entity_type IN ('env_var', 'env_def')
-          AND file_path IN ({placeholders})
-        """,
-        file_paths,
-    ).fetchall()
-    referenced = conn.execute(
-        f"""
-        SELECT name, file_path FROM entity
-        WHERE entity_type IN ('env_ref', 'env_use')
-          AND file_path IN ({placeholders})
-        """,
-        file_paths,
-    ).fetchall()
 
-    # For each referenced env, find where it's defined ELSEWHERE in the graph.
-    ref_names = sorted({r["name"] for r in referenced})
-    external_defs: list[dict[str, Any]] = []
-    if ref_names:
-        for name in ref_names:
-            rows = conn.execute(
-                """
-                SELECT file_path, value FROM entity
-                WHERE entity_type IN ('env_var', 'env_def') AND name = ?
-                """,
-                (name,),
-            ).fetchall()
-            for r in rows:
-                if r["file_path"] in file_paths:
-                    continue  # already in `defined`
-                external_defs.append({
-                    "name": name,
-                    "defined_in": r["file_path"],
-                    "value": r["value"],
-                })
+def _env_vars(conn: sqlite3.Connection, files: list[str]) -> dict[str, Any]:
+    """Env vars defined and read in these files, and where else the read ones are defined."""
+    inside = set(files)
+    defined = _in_files(conn, "SELECT name, value, file_path FROM entity WHERE entity_type IN "
+                        f"{_DEFINES} AND file_path IN ({{}}) ORDER BY name", files)
+    read = _in_files(conn, "SELECT name, file_path FROM entity WHERE entity_type IN "
+                     f"{_READS} AND file_path IN ({{}}) ORDER BY name", files)
+    elsewhere = _in_files(conn, "SELECT name, value, file_path FROM entity WHERE entity_type IN "
+                          f"{_DEFINES} AND name IN ({{}}) ORDER BY name, file_path",
+                          sorted({r["name"] for r in read}))
+
+    def item(r: sqlite3.Row) -> dict[str, Any]:
+        value = shorten(redact_value(r["name"], r["value"]), 200)
+        return {"name": r["name"], **({"value": value} if value else {}), "file": r["file_path"]}
 
     return {
-        "defined": [{"name": r["name"], "value": r["value"], "file": r["file_path"]}
-                    for r in defined],
-        "referenced": [{"name": r["name"], "file": r["file_path"]} for r in referenced],
-        "external_definitions": external_defs,
+        "defined": [item(r) for r in defined],
+        "referenced": [{"name": r["name"], "file": r["file_path"]} for r in read],
+        "external_definitions": [item(r) for r in elsewhere if r["file_path"] not in inside],
     }
 
 
-def _dependencies_for_resources(
-    conn: sqlite3.Connection, resource_uids: list[str],
-) -> list[dict[str, Any]]:
-    """1-hop dependencies (out-edges) from each resource."""
-    if not resource_uids:
-        return []
-    out: list[dict[str, Any]] = []
-    rel_types = ("DEPENDS_ON", "USES", "MOUNTS", "EXPOSES")
-    placeholders = ",".join("?" * len(resource_uids))
-    rel_placeholders = ",".join("?" * len(rel_types))
-    rows = conn.execute(
-        f"""
-        SELECT src_id, dst_kind, dst_id, rel_type
-        FROM edge
-        WHERE src_kind = 'resource' AND src_id IN ({placeholders})
-          AND rel_type IN ({rel_placeholders})
-        """,
-        (*resource_uids, *rel_types),
-    ).fetchall()
+def _dependencies(conn: sqlite3.Connection, resources: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """What these resources rely on, one hop away."""
+    names = {r["uid"]: f"{r['kind']} {r['name']}" for r in resources}
+    rows = _in_files(conn, "SELECT src_id, dst_kind, dst_id, rel_type FROM edge WHERE "
+                     "src_kind = 'resource' AND src_id IN ({}) AND rel_type IN "
+                     f"{_DEPENDS} ORDER BY rel_type, dst_kind", list(names))
+    seen, out = set(), []
     for r in rows:
-        # Enrich destination with its name if it's a resource.
-        target_name = r["dst_id"]
-        if r["dst_kind"] == "resource":
-            res_row = conn.execute(
-                "SELECT name, kind FROM resource WHERE uid = ?", (r["dst_id"],),
-            ).fetchone()
-            if res_row:
-                target_name = f"{res_row['kind']} {res_row['name']}"
-        out.append({
-            "from_uid": r["src_id"],
-            "to_kind": r["dst_kind"],
-            "to": target_name,
-            "rel_type": r["rel_type"],
-        })
+        key = (names[r["src_id"]], r["dst_kind"], r["dst_id"], r["rel_type"])
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(compact_node(describe_node(conn, r["dst_kind"], r["dst_id"]),
+                                rel_type=r["rel_type"],
+                                needed_by=names[r["src_id"]] if len(names) > 1 else None))
     return out
 
 
-def _compress_to_budget(payload: dict[str, Any], char_budget: int) -> dict[str, Any]:
-    """Iteratively shrink `payload` until json.dumps fits under char_budget."""
-    if char_budget <= 0:
-        return payload
+def _recent_changes(conn: sqlite3.Connection, files: list[str]) -> list[dict[str, Any]]:
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+    rows = [r for r in _in_files(conn, "SELECT path, modified_at FROM file WHERE path IN ({})", files)
+            if r["modified_at"] >= cutoff]
+    rows.sort(key=lambda r: r["modified_at"], reverse=True)
+    return [{"file": r["path"], "modified_at": r["modified_at"]} for r in rows[:50]]
 
-    def size(p: dict) -> int:
-        return len(json.dumps(p))
 
-    if size(payload) <= char_budget:
-        return payload
-
-    # Step 1: drop `properties` from each resource.
-    for r in payload.get("resources", []):
-        r.pop("properties", None)
-    if size(payload) <= char_budget:
-        payload.setdefault("_compression", []).append("dropped:properties")
-        return payload
-
-    # Step 2: drop env_var values (keep names + files).
-    ev = payload.get("env_vars", {})
-    for entry in ev.get("defined", []):
-        entry.pop("value", None)
-    for entry in ev.get("external_definitions", []):
-        entry.pop("value", None)
-    if size(payload) <= char_budget:
-        payload.setdefault("_compression", []).extend(["dropped:properties", "dropped:env_values"])
-        return payload
-
-    # Step 3: drop non-production resources.
-    payload["resources"] = [
-        r for r in payload.get("resources", [])
-        if r.get("risk_tier") == "red" or r.get("environment") == "production"
-    ] or payload["resources"][:5]
-    if size(payload) <= char_budget:
-        payload.setdefault("_compression", []).extend(
-            ["dropped:properties", "dropped:env_values", "dropped:non_prod_resources"])
-        return payload
-
-    # Step 4: truncate lists.
-    payload["resources"] = payload.get("resources", [])[:5]
-    payload["dependencies"] = payload.get("dependencies", [])[:10]
-    payload["recent_changes"] = payload.get("recent_changes", [])[:5]
-    if payload.get("env_vars"):
-        for k in ("defined", "referenced", "external_definitions"):
-            if k in payload["env_vars"]:
-                payload["env_vars"][k] = payload["env_vars"][k][:8]
-
-    payload.setdefault("_compression", []).extend([
-        "dropped:properties", "dropped:env_values",
-        "dropped:non_prod_resources", "truncated:lists",
-    ])
-    if size(payload) <= char_budget:
-        return payload
-
-    # Step 5: nuclear — keep summary + production resources only.
-    payload = {
-        "target": payload.get("target"),
-        "found": payload.get("found"),
-        "summary": payload.get("summary"),
-        "resources": payload.get("resources", [])[:3],
-        "_compression": payload.get("_compression", []) + ["nuclear:summary_only"],
-    }
+def _compress(payload: dict[str, Any], limit: int, omitted: dict[str, int]) -> dict[str, Any]:
+    trimmed = []
+    if size(payload) > limit:
+        for r in payload["resources"]:
+            r.pop("properties", None)
+        trimmed.append("properties")
+    if size(payload) > limit:
+        for key in ("defined", "external_definitions"):
+            for entry in payload["env_vars"][key]:
+                entry.pop("value", None)
+        trimmed.append("env values")
+    if trimmed:
+        payload["_compression"] = trimmed
+    payload = fit(payload, limit, omitted)
+    if size(payload) > limit:  # only a very long target gets here
+        payload["target"] = shorten(payload["target"], 60)
+        payload = {k: payload[k] for k in ("target", "found", "summary")}
     return payload

@@ -12,22 +12,28 @@ Design:
   * The recommendation NEVER auto-executes. We surface; the agent / human
     decides. (HITL gate per OWASP 2026 guidance.)
   * Tiers are computed from explicit signals only. No model in the loop.
-  * Cheap: one targeted query per call. Designed to be invoked on every
-    destructive tool call as a PreToolUse hook.
+  * Cheap: a few indexed queries per call. Designed to be invoked on every
+    Bash tool call as a PreToolUse hook.
+
+Two entry points: assess() takes an (operation, target) pair, assess_command()
+takes a whole shell command and returns the worst thing in it.
 """
 
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from engram.graph import (
     RISK_GREEN, RISK_ORANGE, RISK_RED,
-    find_resource_by_name, find_resources_for_service,
-    get_edges_to,
+    describe_node, get_edges_to, get_user_annotations, like_escape,
 )
+
+if TYPE_CHECKING:
+    from engram.hook.classifier import CommandIntent
 
 
 # ---------------------------------------------------------------------------
@@ -61,25 +67,19 @@ def classify_operation(operation: str) -> str:
     Accepts things like 'terraform destroy', 'kubectl delete', 'helm uninstall',
     'rm -rf /etc', or just 'destroy'.
     """
-    op = operation.strip().lower()
-    if not op:
-        return "unknown"
+    from engram.hook.classifier import classify
 
-    # Pull out the verb. For shell-style invocations the verb is usually the
-    # second word; for bare verbs it's the first.
-    tokens = re.findall(r"[a-z\-_]+", op)
-    if not tokens:
-        return "unknown"
+    intent = classify(operation)
+    if intent.is_infra_command and intent.op_class:
+        return intent.op_class
 
-    for tok in tokens:
-        if tok in _DESTRUCTIVE_VERBS:
-            return "destructive"
-    for tok in tokens:
-        if tok in _MUTATING_VERBS:
-            return "mutating"
-    for tok in tokens:
-        if tok in _READ_VERBS:
-            return "read"
+    # Not a command line we know: look for a verb, including inside
+    # compound words such as "delete-db-instance".
+    words = [w for w in re.findall(r"[a-z]+", operation.lower())]
+    for verbs, name in ((_DESTRUCTIVE_VERBS, "destructive"), (_MUTATING_VERBS, "mutating"),
+                        (_READ_VERBS, "read")):
+        if any(w in verbs for w in words):
+            return name
     return "unknown"
 
 
@@ -87,26 +87,47 @@ def classify_operation(operation: str) -> str:
 # Environment inference.
 # ---------------------------------------------------------------------------
 
-_PROD_HINTS = ("prod", "production", "live")
-_STAGING_HINTS = ("stag", "staging", "preprod", "pre-prod", "uat", "qa")
-_DEV_HINTS = ("dev", "develop", "development", "local", "test", "sandbox")
+_PROD_HINTS = frozenset({"prod", "production", "prd", "live"})
+_STAGING_HINTS = frozenset({"stag", "staging", "stg", "stage", "preprod", "uat", "qa"})
+_DEV_HINTS = frozenset({"dev", "develop", "development", "local", "test", "testing", "sandbox"})
+# "non-prod" and "pre-prod" split into two segments; the first one flips the meaning.
+_NEGATIONS = frozenset({"non", "not", "no"})
 
 
-def infer_environment_from_path(path: str) -> str:
-    """Best-effort environment inference from a file or resource path."""
+def infer_environment_from_path(path: str, root: str = "") -> str:
+    """Best-effort environment inference from a file path or resource name.
+
+    Pass the directory that was indexed as `root` so that only the part of the
+    path inside it counts. Otherwise a checkout under ~/dev/ marks everything
+    "dev", and a user called "live" marks everything production.
+    """
     if not path:
         return ""
-    p = path.lower().replace("\\", "/")
-    segments = re.split(r"[/_.\-]", p)
-    for seg in segments:
-        if seg in _PROD_HINTS:
-            return "production"
-    for seg in segments:
-        if seg in _STAGING_HINTS:
-            return "staging"
-    for seg in segments:
-        if seg in _DEV_HINTS:
-            return "dev"
+    p = path.replace("\\", "/")
+    base = root.replace("\\", "/").rstrip("/")
+    if base and (p == base or p.startswith(base + "/")):
+        p = p[len(base):]
+    p = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "-", p).lower()
+    segments = [s for s in re.split(r"[^a-z0-9]+", p) if s]
+    found = set()
+    for i, seg in enumerate(segments):
+        # prod1, prod2 and prod-eu are all production.
+        word = seg.rstrip("0123456789") or seg
+        prev = segments[i - 1] if i else ""
+        if word in ("nonprod", "nonproduction") or (word in _PROD_HINTS and prev in _NEGATIONS):
+            found.add("dev")
+        elif word in _PROD_HINTS and prev == "pre":
+            found.add("staging")
+        elif word in _PROD_HINTS:
+            found.add("production")
+        elif word in _STAGING_HINTS:
+            found.add("staging")
+        elif word in _DEV_HINTS:
+            found.add("dev")
+    # The most dangerous reading wins.
+    for env in ("production", "staging", "dev"):
+        if env in found:
+            return env
     return ""
 
 
@@ -175,19 +196,23 @@ def collect_dependents(
 def recent_incidents(
     conn: sqlite3.Connection, target_name: str, *, limit: int = 5,
 ) -> list[dict[str, Any]]:
-    """Memory entries of type 'error' or 'runbook' mentioning the target name."""
+    """Memory entries of type 'error' or 'runbook' that name the target as a word."""
+    name = target_name.strip()
+    if len(name) < 3:
+        return []
     rows = conn.execute(
         """
         SELECT id, content, memory_type, created_at, service_name
         FROM memory
-        WHERE memory_type IN ('error', 'runbook')
-          AND lower(content) LIKE ?
+        WHERE memory_type IN ('error', 'runbook') AND source <> 'hook-override'
+          AND (service_name = ? OR content LIKE ? ESCAPE '\\')
         ORDER BY created_at DESC
-        LIMIT ?
         """,
-        (f"%{target_name.lower()}%", limit),
+        (name, f"%{like_escape(name)}%"),
     ).fetchall()
-    return [dict(r) for r in rows]
+    word = re.compile(rf"(?<![\w-]){re.escape(name)}(?![\w-])", re.I)
+    hits = [dict(r) for r in rows if r["service_name"] == name or word.search(r["content"])]
+    return hits[:limit]
 
 
 # ---------------------------------------------------------------------------
@@ -206,155 +231,420 @@ class BlastRadiusResult:
     dependents: list[dict[str, Any]] = field(default_factory=list)
     incident_refs: list[dict[str, Any]] = field(default_factory=list)
     reasons: list[str] = field(default_factory=list)
+    also_removed: list[dict[str, Any]] = field(default_factory=list)  # parts of the target
+    matched_by: str = ""        # how the target was resolved; "" if it was not
+    namespace: str = ""
+
+
+_ACTION_RANK = {"proceed": 0, "confirm": 1, "block": 2}
+
+# Longest list in a JSON answer; the counts are always complete.
+_MAX_LISTED = 50
+
+# These describe how a resource is packaged. They don't stop working without it.
+_PACKAGING_KINDS = ("helm:values", "kustomize:")
+
+# A kube context with one of these names is a cluster on this machine.
+_LOCAL_CONTEXT = re.compile(
+    r"^(minikube|docker-desktop|docker-for-desktop|rancher-desktop|orbstack|microk8s|"
+    r"colima.*|kind-.*|k3d-.*|k3s-default)$", re.I)
+
+# Deleting these never destroys infrastructure, even though they may contain .tf files.
+_DISPOSABLE_DIRS = frozenset({
+    ".terraform", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", "target",
+    "vendor", ".cache", ".next", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", "coverage",
+    ".gradle", ".terragrunt-cache", "cdk.out", "out",
+})
+_INFRA_FILE = re.compile(
+    r"(\.tf|\.tfvars|\.tfstate(\..*)?|^terragrunt\.hcl|^Chart\.yaml|^kustomization\.ya?ml|"
+    r"^Pulumi.*\.yaml|^(docker-)?compose.*\.ya?ml)$")
 
 
 def assess(
     conn: sqlite3.Connection,
     operation: str,
-    target: str,
+    target: str = "",
+    *,
+    namespace: str = "",
+    cwd: str = "",
 ) -> BlastRadiusResult:
     """The single function an agent calls before any destructive action.
 
-    Returns a fully-populated BlastRadiusResult. Never raises on missing data;
-    if the target is unknown, returns RISK_ORANGE with action='confirm'
-    (better to ask than to silently miss).
-    """
-    op_class = classify_operation(operation)
+    `operation` may be a bare phrase ("terraform destroy") or a full command;
+    a namespace, profile or target written in the command is taken into account.
+    Pass `cwd` when the command acts on its directory, as terraform does.
 
+    Returns a fully-populated BlastRadiusResult. Never raises on missing data;
+    an unknown target of a destructive operation is RISK_ORANGE with
+    action='confirm' (better to ask than to silently miss).
+    """
+    from engram.hook.classifier import CommandIntent, classify
+
+    intent = classify(operation, cwd)
+    if not intent.is_infra_command:
+        intent = CommandIntent(operation, "", True, op_class=classify_operation(operation), cwd=cwd)
+    intent.operation = operation
+    target = (target or "").strip()
+    if target and target not in intent.targets:
+        intent.targets = [target, *intent.targets]
+        intent.directory_scoped = False
+        if intent.paths and "/" not in target:
+            intent.paths = []
+    if namespace:
+        intent.namespace = namespace
+    result = assess_intent(conn, intent)
+    result.target = target or result.target
+    return result
+
+
+def assess_command(
+    conn: sqlite3.Connection | None, command: str, *, cwd: str = "", ambient: bool = True,
+) -> BlastRadiusResult | None:
+    """Assess every infrastructure command in a shell string; return the worst result.
+
+    None means the string runs nothing that touches infrastructure. With
+    `ambient`, the current kube context, AWS profile and similar are read too.
+    Works without a graph (conn=None), from names and paths alone.
+    """
+    from engram.hook.ambient import add_ambient_hints
+    from engram.hook.classifier import classify_all
+
+    worst: BlastRadiusResult | None = None
+    for intent in classify_all(command, cwd):
+        if ambient and intent.op_class != "read":
+            add_ambient_hints(intent)
+        result = assess_intent(conn, intent)
+        if worst is None or (_ACTION_RANK[result.action], _tier_rank(result.risk_tier)) > \
+                (_ACTION_RANK[worst.action], _tier_rank(worst.risk_tier)):
+            worst = result
+    return worst
+
+
+def assess_intent(
+    conn: sqlite3.Connection | None, intent: "CommandIntent",
+) -> BlastRadiusResult:
+    """Assess one parsed command against the graph."""
+    op_class = intent.op_class or "unknown"
+    tool = intent.operation.split(" ", 1)[0]
     result = BlastRadiusResult(
-        operation=operation,
-        operation_class=op_class,
-        target=target,
+        operation=intent.operation, operation_class=op_class,
+        target=" ".join(intent.targets) or intent.target, namespace=intent.namespace,
     )
 
-    # Step 1: resolve the target. Try direct resource match, then service.
-    resources = find_resource_by_name(conn, target)
-    if not resources:
-        resources = find_resources_for_service(conn, target)
+    # Step 1: what does it touch?
+    resources, result.matched_by = _resolve_intent(conn, intent, tool) if conn else ([], "")
     result.resolved_resources = resources
 
-    # Step 2: collect user annotations on resolved resources. These are the
-    # "tell Engram what only you know" facts for click-ops resources.
-    # User-set environment OVERRIDES auto-inferred environment.
-    from engram.graph import get_user_annotations
-    user_annotations_by_uid: dict[str, dict[str, str]] = {}
-    for r in resources:
-        anns = get_user_annotations(conn, r["uid"])
-        if anns:
-            user_annotations_by_uid[r["uid"]] = anns
+    if tool in ("rm", "find") and intent.paths and not resources \
+            and not any(_holds_infra(conn, p) for p in intent.paths):
+        result.reasons.append("No infrastructure files under that path.")
+        return result
 
-    # Step 3: infer environment.
-    # Priority: user-set environment > Resource.environment column > path inference.
-    user_envs = {
-        anns.get("environment", "") for anns in user_annotations_by_uid.values()
-        if anns.get("environment")
-    }
-    if "production" in user_envs:
-        result.environment = "production"
-    elif "staging" in user_envs:
-        result.environment = "staging"
-    elif user_envs:
-        result.environment = next(iter(user_envs))
-    else:
-        envs = {r.get("environment", "") for r in resources if r.get("environment")}
-        if envs:
-            if "production" in envs:
-                result.environment = "production"
-            elif "staging" in envs:
-                result.environment = "staging"
-            else:
-                result.environment = next(iter(envs))
-        else:
-            for r in resources:
-                inferred = infer_environment_from_path(r.get("file_path", ""))
-                if inferred:
-                    result.environment = inferred
-                    break
-            if not result.environment:
-                result.environment = infer_environment_from_path(target)
+    # Step 2: which environment is that?
+    acting = _acting(resources, intent, tool)
+    annotations = {r["uid"]: a for r in acting
+                   if conn and (a := get_user_annotations(conn, r["uid"]))}
+    local = bool(intent.kube_context and _LOCAL_CONTEXT.match(intent.kube_context))
+    result.environment, why = _environment(conn, intent, acting, annotations)
+    if local:
+        result.environment = "dev"
+        why = f"the kube context '{intent.kube_context}' is a cluster on this machine"
 
-    # Step 3: dependents (1-hop) for each resolved resource.
-    seen_keys: set[tuple[str, str]] = set()
-    for r in resources[:20]:  # cap fan-out
-        for dep in collect_dependents(conn, "resource", r["uid"], hops=1, limit=50):
-            k = (dep["kind"], dep["id"])
-            if k not in seen_keys:
-                seen_keys.add(k)
-                result.dependents.append(dep)
+    # Step 3: who relies on it, and what goes down with it?
+    if conn and op_class != "read":
+        _relations(conn, intent, result, acting)
 
-    # Step 4: recent incidents mentioning the target.
-    result.incident_refs = recent_incidents(conn, target)
+    # Step 4: has this target hurt before?
+    if conn:
+        found: dict[str, dict[str, Any]] = {}
+        for name in intent.targets[:10]:
+            for ref in recent_incidents(conn, name):
+                found.setdefault(ref["id"], ref)
+        result.incident_refs = list(found.values())[:5]
 
-    # Step 5: decide tier + action.
-    tier_from_env = tier_for_environment(result.environment)
-
-    # Bias up for destructive ops in any non-green environment.
+    # Step 5: tier and action.
+    tier = tier_for_environment(result.environment)
     if op_class == "destructive":
-        result.risk_tier = RISK_RED if tier_from_env in (RISK_ORANGE, RISK_RED) else RISK_ORANGE
-        if result.dependents:
-            # Many dependents pushes a destructive op to red regardless of env.
-            if len(result.dependents) >= 5:
-                result.risk_tier = RISK_RED
-    elif op_class == "mutating":
-        result.risk_tier = tier_from_env
+        # Only production is ever blocked. A count of dependents is reported, not judged:
+        # it says how much is connected, not how much it would hurt.
+        result.risk_tier = RISK_RED if tier == RISK_RED else RISK_ORANGE
+        result.action = "block" if result.risk_tier == RISK_RED and intent.precise else "confirm"
     elif op_class == "read":
-        result.risk_tier = RISK_GREEN
+        result.risk_tier, result.action = RISK_GREEN, "proceed"
     else:
-        # Unknown op class — be conservative.
-        result.risk_tier = max(RISK_ORANGE, tier_from_env, key=_tier_rank)
+        if op_class == "unknown":
+            tier = max(RISK_ORANGE, tier, key=_tier_rank)
+        # Changing production is normal work, but a person should say yes.
+        result.risk_tier = tier
+        result.action = "proceed" if tier == RISK_GREEN else "confirm"
 
-    # Recommendation.
-    if result.risk_tier == RISK_RED:
-        result.action = "block"
-    elif result.risk_tier == RISK_ORANGE:
-        result.action = "confirm"
-    else:
-        result.action = "proceed"
-
-    # Reasons (human-readable explainer).
-    if op_class == "destructive":
-        result.reasons.append(f"Operation '{operation}' is destructive (deletes/destroys state).")
-    elif op_class == "mutating":
-        result.reasons.append(f"Operation '{operation}' mutates state.")
-    elif op_class == "read":
-        result.reasons.append(f"Operation '{operation}' is read-only.")
-    else:
-        result.reasons.append(f"Operation '{operation}' could not be classified — treating cautiously.")
-
-    if result.environment == "production":
-        result.reasons.append("Target is in PRODUCTION.")
-    elif result.environment == "staging":
-        result.reasons.append("Target is in staging.")
-    elif result.environment:
-        result.reasons.append(f"Target environment: {result.environment}.")
-    else:
-        result.reasons.append("Target environment could not be inferred.")
-
-    if not resources:
-        result.reasons.append(
-            f"No Resource matched '{target}' in the graph — recommend confirming "
-            "the target name and re-running `engram index` if recently changed."
-        )
-
-    if result.dependents:
-        result.reasons.append(f"{len(result.dependents)} dependent resource(s) found.")
-
-    if result.incident_refs:
-        result.reasons.append(
-            f"{len(result.incident_refs)} prior incident/runbook memory(s) mention this target."
-        )
-
-    # Surface user annotations — they're the "I told Engram so" reasons.
-    for uid, anns in user_annotations_by_uid.items():
-        if "owner" in anns:
-            result.reasons.append(f"User-set owner: {anns['owner']}.")
-        if "runbook" in anns:
-            result.reasons.append(f"User-attached runbook: {anns['runbook']}")
-        if "note" in anns:
-            result.reasons.append(f"User note: {anns['note']}")
-        # environment is already surfaced via the env line above.
-
+    _explain(result, intent, why, annotations)
     return result
+
+
+def _resolve_intent(
+    conn: sqlite3.Connection, intent: "CommandIntent", tool: str,
+) -> tuple[list[dict[str, Any]], str]:
+    from engram.safety.resolve import _LOCAL_TOOLS, in_family, resolve, resources_at
+
+    found: dict[str, dict[str, Any]] = {}
+    how = ""
+    for path in intent.paths:
+        for r in resources_at(conn, path):
+            found[r["uid"]] = r
+            how = "path"
+    if not intent.paths:
+        for target in intent.targets:
+            rows, matched = resolve(conn, target, cwd=intent.cwd)
+            if tool in _LOCAL_TOOLS:
+                rows = [r for r in rows if in_family(r["kind"], tool)]
+            if rows:
+                how = how or matched
+            found.update((r["uid"], r) for r in rows)
+
+    if intent.directory_scoped and intent.cwd:
+        here = resources_at(conn, intent.cwd)
+        if tool in ("terraform", "tofu") or (tool == "terragrunt" and here):
+            # Terraform loads one directory, not the tree below it.
+            real = {intent.cwd, os.path.realpath(intent.cwd)}
+            here = [r for r in here if r["kind"].startswith("tf:")
+                    and os.path.dirname(r["file_path"]) in real] or \
+                   ([] if tool != "terragrunt" else here)
+        elif tool in _LOCAL_TOOLS:
+            here = [r for r in here if r["kind"].startswith("compose:")
+                    and os.path.dirname(r["file_path"]) in
+                    {intent.cwd, os.path.realpath(intent.cwd)}]
+        for r in here:
+            found[r["uid"]] = r
+            how = "directory"
+
+    rows = list(found.values())
+    if intent.namespace and intent.uses_kube:
+        # `-n staging` rules out the resource of the same name in prod.
+        rows = [r for r in rows if not r["kind"].startswith("k8s:")
+                or r["namespace"] in ("", intent.namespace)]
+    return rows, how if rows else ""
+
+
+def _relations(
+    conn: sqlite3.Connection, intent: "CommandIntent", result: BlastRadiusResult,
+    acting: list[dict[str, Any]],
+) -> None:
+    """Fill in `dependents` and `also_removed`.
+
+    One thing defined in several files (a base, an overlay, a rendered copy) counts once.
+    """
+    def identity(node: dict[str, Any]) -> tuple[str, ...]:
+        if node["kind"] == "resource":
+            return (node["resource_kind"], node["name"], node["namespace"])
+        return (node["kind"], node["id"])
+
+    own_ids = {r["uid"] for r in result.resolved_resources}
+    own_files = {r["file_path"] for r in result.resolved_resources} if intent.paths or \
+        intent.directory_scoped else set()
+    seen = {(r["kind"], r["name"], r["namespace"]) for r in result.resolved_resources}
+    parts: dict[tuple[str, ...], dict[str, Any]] = {}
+    others: dict[tuple[str, ...], dict[str, Any]] = {}
+
+    for r in acting[:50]:
+        if r["kind"] == "k8s:Namespace":
+            for row in conn.execute(
+                    "SELECT uid FROM resource WHERE namespace = ? AND kind LIKE 'k8s:%' "
+                    "AND uid <> ? LIMIT 200", (r["name"], r["uid"])):
+                node = describe_node(conn, "resource", row["uid"])
+                parts.setdefault(identity(node), node)
+        for dep in collect_dependents(conn, "resource", r["uid"], hops=1, limit=200):
+            if dep["id"] in own_ids or dep["id"] in own_files:
+                continue
+            node = {**describe_node(conn, dep["kind"], dep["id"]), "rel_type": dep["rel_type"]}
+            if node.get("resource_kind", "").startswith(_PACKAGING_KINDS):
+                continue
+            key = identity(node)
+            if key not in seen:
+                (parts if dep["rel_type"] == "BELONGS_TO" else others).setdefault(key, node)
+
+    result.also_removed = list(parts.values())
+    result.dependents = [n for key, n in others.items() if key not in parts]
+
+
+def _acting(
+    resources: list[dict[str, Any]], intent: "CommandIntent", tool: str,
+) -> list[dict[str, Any]]:
+    """The matches this tool can act on. Others that share the name are only context."""
+    from engram.safety.resolve import in_family
+
+    acting = [r for r in resources if in_family(r["kind"], tool)]
+    if not acting and not (intent.uses_kube and intent.namespace):
+        return resources
+    return acting
+
+
+def _environment(
+    conn: sqlite3.Connection | None, intent: "CommandIntent", acting: list[dict[str, Any]],
+    annotations: dict[str, dict[str, str]],
+) -> tuple[str, str]:
+    """The most dangerous environment any signal points at, and which signal it was."""
+    signals: list[tuple[str, str]] = []
+    for r in acting:
+        said = annotations.get(r["uid"], {}).get("environment", "")
+        env = said or r.get("environment", "")
+        if env:
+            env = infer_environment_from_path(env) or env
+            source = "you annotated it" if said else f"{r['kind']} {r['name']} in {r['file_path']}"
+            signals.append((env, source))
+    if annotations and signals and any(a.get("environment") for a in annotations.values()):
+        return _worst(signals)             # the user said so: names no longer get a vote
+
+    for name in intent.targets:
+        signals.append((infer_environment_from_path(os.path.basename(name.rstrip("/")) or name),
+                        f"the name '{name}'"))
+    if intent.namespace:
+        signals.append((infer_environment_from_path(intent.namespace),
+                        f"namespace '{intent.namespace}'"))
+        if conn and intent.uses_kube:
+            row = conn.execute(
+                "SELECT environment FROM resource WHERE namespace = ? AND kind LIKE 'k8s:%' "
+                "AND environment = 'production' LIMIT 1", (intent.namespace,)).fetchone()
+            if row:
+                signals.append(("production", f"other resources in namespace '{intent.namespace}'"))
+    if intent.kube_context:
+        signals.append((infer_environment_from_path(intent.kube_context),
+                        f"kube context '{intent.kube_context}'"))
+    for hint in intent.hints:
+        signals.append((infer_environment_from_path(os.path.basename(hint)), f"'{hint}'"))
+    if not acting:
+        for path in intent.paths or ([intent.cwd] if intent.directory_scoped and intent.cwd
+                                     else []):
+            signals.append((infer_environment_from_path(_repo_relative(path)), f"path {path}"))
+    return _worst(signals)
+
+
+def _worst(signals: list[tuple[str, str]]) -> tuple[str, str]:
+    for env in ("production", "staging"):
+        for found, source in signals:
+            if found == env:
+                return env, source
+    return next(((e, s) for e, s in signals if e), ("", ""))
+
+
+def _repo_relative(path: str) -> str:
+    """The part of a path that describes the project: from its git root down."""
+    probe = path
+    while True:
+        if os.path.exists(os.path.join(probe, ".git")):
+            return os.path.relpath(path, os.path.dirname(probe))
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    return "/".join(path.replace("\\", "/").rstrip("/").split("/")[-2:])
+
+
+def _holds_infra(conn: sqlite3.Connection | None, path: str) -> bool:
+    """Would deleting this path delete infrastructure code or state?"""
+    from engram.safety.resolve import files_at
+
+    name = os.path.basename(path.rstrip("/\\"))
+    if name in _DISPOSABLE_DIRS:
+        return False
+    if _INFRA_FILE.search(name):
+        return True
+    if conn and files_at(conn, path):
+        return True
+    if any(ch in name for ch in "*?["):
+        path = os.path.dirname(path)
+    looked = 0
+    for _root, dirs, files in os.walk(path):
+        dirs[:] = [d for d in dirs if d not in _DISPOSABLE_DIRS and d != ".git"]
+        if any(_INFRA_FILE.search(f) for f in files):
+            return True
+        looked += 1 + len(files)
+        if looked > 3000:                  # this runs before every rm; stay quick
+            break
+    return False
+
+
+def _explain(
+    result: BlastRadiusResult, intent: "CommandIntent", why: str,
+    annotations: dict[str, dict[str, str]],
+) -> None:
+    say = result.reasons.append
+    operation = intent.operation
+    if result.operation_class == "destructive":
+        say(f"Operation '{operation}' is destructive (deletes/destroys state).")
+    elif result.operation_class == "mutating":
+        say(f"Operation '{operation}' mutates state.")
+    elif result.operation_class == "read":
+        say(f"Operation '{operation}' is read-only.")
+    else:
+        say(f"Operation '{operation}' could not be classified — treating cautiously.")
+
+    because = f" ({why})" if why else ""
+    if result.environment == "production":
+        say(f"Target is in PRODUCTION{because}.")
+    elif result.environment == "staging":
+        say(f"Target is in staging{because}.")
+    elif result.environment:
+        say(f"Target environment: {result.environment}{because}.")
+    else:
+        say("Target environment could not be inferred.")
+
+    if not intent.precise:
+        say("What exactly this deletes is not visible from the command.")
+    if not result.resolved_resources and result.operation_class != "read":
+        if intent.targets:
+            say(f"No Resource matched '{result.target}' in the graph — confirm the target name, "
+                "and re-run `engram index` if it changed recently.")
+        elif intent.directory_scoped and intent.cwd:
+            say(f"Nothing indexed for {intent.cwd} — run `engram index --path` on this repo.")
+        else:
+            say("No target was given, so its dependents are unknown.")
+    if result.also_removed and result.operation_class == "destructive":
+        say(f"{len(result.also_removed)} more thing(s) go with it: "
+            f"{_names(result.also_removed)}.")
+    if result.dependents:
+        say(f"{len(result.dependents)} dependent resource(s) found: {_names(result.dependents)}.")
+    if result.incident_refs:
+        say(f"{len(result.incident_refs)} prior incident/runbook memory(s) mention this target.")
+
+    # Surface user annotations: they're the "I told Engram so" reasons.
+    said: set[str] = set()
+    for anns in annotations.values():
+        for key, text in (("owner", "User-set owner: {}."), ("runbook", "User-attached runbook: {}"),
+                          ("note", "User note: {}")):
+            if key in anns:
+                said.add(text.format(anns[key]))
+    result.reasons.extend(sorted(said))
+
+
+def _names(nodes: list[dict[str, Any]], limit: int = 5) -> str:
+    more = len(nodes) - limit
+    return ", ".join(n["label"] for n in nodes[:limit]) + (f" and {more} more" if more > 0 else "")
+
+
+def to_payload(result: BlastRadiusResult) -> dict[str, Any]:
+    """The JSON shape shared by the MCP tool and `engram assess --json`."""
+    return {
+        "action": result.action,
+        "risk_tier": result.risk_tier,
+        "environment": result.environment,
+        "operation": result.operation,
+        "operation_class": result.operation_class,
+        "target": result.target,
+        "namespace": result.namespace,
+        "matched_by": result.matched_by,
+        "reasons": result.reasons,
+        "dependent_count": len(result.dependents),
+        "dependents": result.dependents[:_MAX_LISTED],
+        "also_removed_count": len(result.also_removed),
+        "also_removed": [n["label"] for n in result.also_removed[:_MAX_LISTED]],
+        "resolved_resources": [
+            {k: r.get(k, "") for k in
+             ("uid", "kind", "name", "namespace", "environment", "file_path")}
+            for r in result.resolved_resources[:_MAX_LISTED]
+        ],
+        "incident_refs": result.incident_refs,
+    }
 
 
 def _tier_rank(tier: str) -> int:

@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
-# Build a multi-format DevOps fixture for end-to-end testing.
+# Build a small DevOps repo to test against: bash tests/build_fixture.sh DIR
+# DIR is replaced if an earlier run made it, and must be empty or absent otherwise.
 set -e
 
-ROOT="${1:-/tmp/engram_fixture}"
-rm -rf "$ROOT"
+ROOT="${1:?usage: build_fixture.sh DIR}"
+if [ -e "$ROOT/.git/engram-fixture" ]; then
+    rm -rf "$ROOT"
+elif [ -n "$(ls -A "$ROOT" 2>/dev/null)" ]; then
+    echo "$ROOT is not empty and is not an Engram fixture; refusing to replace it." >&2
+    exit 1
+fi
 mkdir -p "$ROOT"/{services/payments,services/orders,infra/prod/k8s,infra/prod/chart,infra/staging}
 cd "$ROOT"
 git init -q .
+touch .git/engram-fixture
 
 cat > services/payments/Dockerfile <<'EOF'
 FROM python:3.12-slim

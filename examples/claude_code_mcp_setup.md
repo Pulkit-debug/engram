@@ -1,94 +1,52 @@
-# Wiring Engram into Claude Code
-
-Two ways to install. Pick whichever you prefer.
-
-## Option A — One-line (recommended)
+# Engram in Claude Code
 
 ```bash
 pipx install engram-devops
-engram init                                  # create ~/.engram/, write default config
-engram index --path ~/projects               # index your repos (one-time)
-engram mcp install --target claude-code      # adds an MCP server entry to ~/.claude.json
+engram init --path ~/projects            # index your repos
+engram hook-install                      # check commands before they run
+engram mcp install --target claude-code  # let Claude ask questions
 ```
 
-That's it. Restart Claude Code. The `blast_radius`, `infra_context`,
-`trace_env_var`, `dependents_of`, `infra_diff`, `service_map`,
-`verify_context`, and `remember/recall/forget` tools are now available
-to every Claude Code session.
+Restart Claude Code. The two installs are independent; use either or both.
 
-## Option B — Manual
+## The hook
 
-Add this entry to `~/.claude.json`:
+`hook-install` adds a `PreToolUse` entry to `~/.claude/settings.json` and leaves your other hooks
+alone. From then on, for every command in Claude Code's Bash tool:
 
-```json
-{
-  "mcpServers": {
-    "engram": {
-      "command": "engram",
-      "args": ["serve"],
-      "env": {}
-    }
-  }
-}
-```
-
-If `engram` isn't on your PATH (e.g. you installed in a venv):
-
-```json
-{
-  "mcpServers": {
-    "engram": {
-      "command": "/path/to/your/venv/bin/python",
-      "args": ["-m", "engram.mcp_server"],
-      "env": {}
-    }
-  }
-}
-```
-
-## First-call test
-
-Once Claude Code is restarted, ask it:
-
-> Engram says my service "payments" — what does it span?
-
-Claude will call `infra_context("payments")` and respond with a structured
-summary: which Dockerfile, which K8s manifests, which Terraform module,
-recent changes, environment variables.
-
-## Optional: safety gate via PreToolUse hook
-
-For the strongest safety posture, configure Claude Code to require a
-`blast_radius` check before any `Bash` invocation that includes
-destructive keywords (`destroy`, `delete`, `uninstall`, `rm -rf`). See
-the [Claude Code hooks docs](https://code.claude.com/docs/en/hooks).
-
-A starter hook config that prompts Engram first:
-
-```jsonc
-{
-  "hooks": {
-    "PreToolUse": [{
-      "matcher": "Bash",
-      "hooks": [{
-        "type": "command",
-        "command": "engram-hook-precheck",
-        "//": "must exit 0 to allow the tool call; non-zero blocks"
-      }]
-    }]
-  }
-}
-```
-
-The `engram-hook-precheck` script (ships with engram on PyPI) inspects the
-proposed command, calls `blast_radius`, and exits non-zero if the action
-is `block`. Read [`docs/HOOK_INTEGRATION.md`](../docs/HOOK_INTEGRATION.md)
-(coming soon) for the script template.
-
-## Troubleshooting
-
-| Symptom | Fix |
+| Engram says | Claude Code |
 |---|---|
-| Claude Code doesn't see the tools after restart | Run `engram diagnose` to confirm the DB exists, then `cat ~/.claude.json` to confirm the entry is present. |
-| `command not found: engram` | Use Option A pipx flow, or use Option B with full path to the venv python. |
-| `engram serve` exits immediately when called by Claude | Run `engram serve` manually in a terminal — any error is printed to stderr. Most common: `ENGRAM_DATA_DIR` mismatch. |
+| proceed | carries on with its normal permission rules |
+| confirm | asks you, with the reasons |
+| block | refuses, and Claude sees why |
+
+Only destroying something in production is blocked. If you do want to run it, run it yourself in a
+terminal, or restart Claude Code with `ENGRAM_HOOK_ALLOW=red`; each use of that is recorded.
+
+If Engram itself fails, destructive commands become a question and everything else runs. Start
+Claude Code with `ENGRAM_HOOK_STRICT=1` to refuse instead.
+
+This is a guard rail for commands Engram recognises. A Python script
+or another MCP server gets past it.
+
+Remove it with `engram hook-uninstall`.
+
+## The MCP server
+
+Ask something like *"What depends on the payments database?"* or *"Where is DATABASE_URL set?"*
+Claude picks the tool.
+
+To register it by hand:
+
+```bash
+claude mcp add engram -- engram-mcp
+```
+
+## If something is wrong
+
+| | |
+|---|---|
+| The tools do not show up | `engram mcp install --target claude-code --dry-run` prints the file and entry. Then run `/mcp` in Claude Code. |
+| `command not found: engram` | Run `pipx ensurepath` and open a new terminal. |
+| Answers are out of date | Run `engram index` again. It reads only files that changed. |
+| Nothing is found | `engram status` shows what is indexed, `engram diagnose` where. |

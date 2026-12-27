@@ -45,8 +45,8 @@ def _patch_gcp(monkeypatch, responses: dict[tuple[str, ...], list | dict]):
                 return _mk(json.dumps(v))
         return _mk("[]")
 
-    monkeypatch.setattr("engram.cloud.gcp_import.subprocess.run", fake_run)
-    monkeypatch.setattr("engram.cloud.gcp_import.shutil.which",
+    monkeypatch.setattr("engram.cloud.common.run_process", fake_run)
+    monkeypatch.setattr("engram.cloud.common.shutil.which",
                         lambda x: "/usr/local/bin/gcloud")
 
 
@@ -165,7 +165,7 @@ def test_gcp_pubsub_topics_and_subscriptions(tmp_db, monkeypatch):
 
 def test_gcp_handles_cli_missing(tmp_db, monkeypatch):
     from engram.cloud.gcp_import import import_gcp
-    monkeypatch.setattr("engram.cloud.gcp_import.shutil.which", lambda x: None)
+    monkeypatch.setattr("engram.cloud.common.shutil.which", lambda x: None)
     stats = import_gcp(tmp_db, kinds=["compute"], project="my-project")
     assert stats.inserted == 0
     assert any("gcloud CLI not found" in r[1] for r in stats.errors)
@@ -219,8 +219,8 @@ def _patch_azure(monkeypatch, responses: dict[tuple[str, ...], list | dict]):
                 return _mk(json.dumps(v))
         return _mk("[]")
 
-    monkeypatch.setattr("engram.cloud.azure_import.subprocess.run", fake_run)
-    monkeypatch.setattr("engram.cloud.azure_import.shutil.which",
+    monkeypatch.setattr("engram.cloud.common.run_process", fake_run)
+    monkeypatch.setattr("engram.cloud.common.shutil.which",
                         lambda x: "/usr/local/bin/az")
 
 
@@ -334,7 +334,7 @@ def test_azure_keyvault(tmp_db, monkeypatch):
 
 def test_azure_handles_cli_missing(tmp_db, monkeypatch):
     from engram.cloud.azure_import import import_azure
-    monkeypatch.setattr("engram.cloud.azure_import.shutil.which", lambda x: None)
+    monkeypatch.setattr("engram.cloud.common.shutil.which", lambda x: None)
     stats = import_azure(tmp_db, kinds=["vm"], subscription="1")
     assert stats.inserted == 0
     assert any("az CLI not found" in r[1] for r in stats.errors)

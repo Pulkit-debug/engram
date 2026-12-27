@@ -1,6 +1,6 @@
 name: Release
 
-# Publishes to PyPI when a version tag (v0.4.1) is pushed.
+# Publishes to PyPI when a version tag (v0.5.0) is pushed.
 # Uses PyPI trusted publishing, so no token is stored in this repo.
 on:
   push:
@@ -14,8 +14,8 @@ jobs:
       id-token: write
       contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Check the tag matches the package version

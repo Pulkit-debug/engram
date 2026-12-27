@@ -1,622 +1,346 @@
-"""GCP resource discovery via the gcloud CLI.
+"""Discover GCP resources through the user's own `gcloud` and `bq` CLIs.
 
-Mirrors aws_import.py: shells out to `gcloud`, parses JSON, inserts
-Resources with `discovered_from = 'gcloud-cli'`. Engram never authenticates
-to GCP.
-
-Supported kinds (v0.4):
-  compute    — Compute Engine instances + disks
-  storage    — Cloud Storage buckets
-  sql        — Cloud SQL instances
-  gke        — GKE clusters + node pools
-  functions  — Cloud Functions
-  run        — Cloud Run services
-  pubsub     — Pub/Sub topics + subscriptions
-  bigquery   — BigQuery datasets + tables
-  iam        — Service Accounts
-  network    — VPC networks + subnetworks + firewall rules
-  dns        — Cloud DNS managed zones
-  secrets    — Secret Manager + Memorystore
+Engram never sees Google credentials. `SERVICES` maps each `--kinds` word to the
+listings behind it. gcloud follows pagination by itself. All listings cover every
+region of the project; `--region` narrows down what is stored.
 """
 
 from __future__ import annotations
 
-import json
-import logging
-import shutil
-import subprocess
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from typing import Callable
+import sqlite3
+from typing import Any, Callable, Iterable, Iterator
 
-from engram.graph import (
-    EdgeSpec, FileRow, ResourceRow,
-    resource_uid, upsert_edge, upsert_file, upsert_resource,
-    upsert_technology, RISK_GREEN, RISK_ORANGE, RISK_RED,
+from engram.cloud.common import (
+    CliError,
+    CloudImportStats,
+    CloudResource,
+    Importer,
+    Listing,
+    SessionError,
+    check_argument,
+    dig,
+    find_cli,
+    last_part,
+    pick,
+    rows,
+    run_cli,
 )
 
-logger = logging.getLogger(__name__)
+_INSTALL_HINT = ("gcloud CLI not found. Install it (https://cloud.google.com/sdk/docs/install) "
+                 "and run `gcloud auth login`.")
+_BQ_LIMIT = 1000
 
-_VIRTUAL_PATH_TEMPLATE = "gcp://{project}/{region}/{service}"
 
+class Gcp(Importer):
+    source = "gcloud-cli"
+    technology = "gcp"
+    tags_key = "labels"
+    location = "global"
 
-@dataclass
-class CloudImportStats:
-    discovered: int = 0
-    inserted: int = 0
-    errors: list[tuple[str, str]] = field(default_factory=list)
-    per_kind: dict[str, int] = field(default_factory=dict)
+    def __init__(self, conn: sqlite3.Connection, stats: CloudImportStats, *, cli: str,
+                 project: str | None, region: str | None) -> None:
+        super().__init__(conn, stats)
+        self.cli = cli
+        self.region = region or ""
+        self.project = project or self._configured_project()
+        stats.scope = f"project {self.project}, {self.region or 'all regions'}"
+
+    def _configured_project(self) -> str:
+        found = run_cli([self.cli, "config", "get-value", "project", "--quiet"],
+                        "config get-value project").strip()
+        if not found or found == "(unset)":
+            raise SessionError("No GCP project is set. Pass --project, or run "
+                               "`gcloud config set project PROJECT_ID`.")
+        return found
+
+    def call(self, *args: str) -> list[dict]:
+        what = " ".join(a for a in args if not a.startswith("-"))
+        return rows(self.json([self.cli, *args, f"--project={self.project}", "--format=json",
+                               "--quiet"], what))
+
+    def in_region(self, location: str) -> bool:
+        return not self.region or location == self.region or location.startswith(self.region + "-")
+
+    def scope(self, resource: CloudResource) -> dict[str, str]:
+        return {"project": self.project, "region": resource.location}
+
+    def file_path(self, service: str, resource: CloudResource) -> str:
+        return f"gcp://{self.project}/{resource.location}/{service}"
+
+    def scan_path(self, service: str, listing: Listing) -> str:
+        return f"gcp://{self.project}/{self.region or '*'}/{service}"
+
+    def covers(self, service: str, listing: Listing, file_path: str, location: str) -> bool:
+        return (file_path.startswith(f"gcp://{self.project}/") and file_path.endswith(f"/{service}")
+                and self.in_region(last_part(location)))
 
 
 def import_gcp(
-    conn,
+    conn: sqlite3.Connection,
     *,
-    kinds: list[str],
+    kinds: Iterable[str],
     project: str | None = None,
     region: str | None = None,
     gcloud_cli: str = "gcloud",
 ) -> CloudImportStats:
-    """Discover GCP resources and insert them into the graph."""
+    """Import the given kinds (keys of SERVICES) from one project."""
     stats = CloudImportStats()
-
-    if not shutil.which(gcloud_cli):
-        stats.errors.append(("__cli__", f"gcloud CLI not found at '{gcloud_cli}'. "
-                             "Install: https://cloud.google.com/sdk/docs/install"))
-        return stats
-
-    project = project or _gcloud_default_project(gcloud_cli)
-    if not project:
-        stats.errors.append(("__cli__",
-            "No GCP project set. Run `gcloud config set project <id>` or pass --project."))
-        return stats
-
-    importers: dict[str, Callable] = {
-        "compute":   _import_compute,
-        "storage":   _import_storage,
-        "sql":       _import_sql,
-        "gke":       _import_gke,
-        "functions": _import_functions,
-        "run":       _import_run,
-        "pubsub":    _import_pubsub,
-        "bigquery":  _import_bigquery,
-        "iam":       _import_iam,
-        "network":   _import_network,
-        "dns":       _import_dns,
-        "secrets":   _import_secrets,
-    }
-    for kind in kinds:
-        if kind not in importers:
-            stats.errors.append((kind, f"unknown kind. Supported: {sorted(importers)}"))
-            continue
-        try:
-            n = importers[kind](conn, stats, project=project,
-                                region=region, gcloud_cli=gcloud_cli)
-            stats.per_kind[kind] = n
-        except _GcloudError as exc:
-            stats.errors.append((kind, str(exc)))
-
-    upsert_technology(conn, "gcp", "cloud")
-
-    # Cross-resource edges, same post-pass as AWS.
     try:
-        from engram.inference.cloud_attachments import link_cloud_attachments
-        link_cloud_attachments(conn)
-    except Exception as exc:
-        logger.warning("cloud-attachment linking (gcp) failed: %s", exc)
-
+        cli = find_cli(gcloud_cli, _INSTALL_HINT)
+        for value, what in ((project, "--project"), (region, "--region")):
+            if value:
+                check_argument(value, what, cli)
+        Gcp(conn, stats, cli=cli, project=project, region=region).run(SERVICES, kinds)
+    except CliError as exc:
+        stats.errors.append(("gcp", str(exc)))
     return stats
 
 
 # ---------------------------------------------------------------------------
-# Per-service
+# Listings.
 # ---------------------------------------------------------------------------
 
-def _import_compute(conn, stats, *, project, region, gcloud_cli) -> int:
-    """Compute Engine instances + disks."""
-    count = 0
-    instances = _gcloud_json(gcloud_cli, project,
-                             ["compute", "instances", "list"])
-    for inst in instances:
-        name = inst.get("name", "")
-        if not name:
-            continue
-        labels = inst.get("labels") or {}
-        env = _env_from_labels(labels) or _env_from_name(name)
-        zone = (inst.get("zone") or "").rsplit("/", 1)[-1]
-        props = {
-            "machine_type": (inst.get("machineType") or "").rsplit("/", 1)[-1],
-            "status": inst.get("status", ""),
-            "zone": zone,
-            "internal_ip": _gcp_first_internal_ip(inst),
-            "labels": labels,
-        }
-        _insert_resource(conn, "compute", name, env, props,
-                         project, zone or "global",
-                         "gcp:compute:Instance")
-        count += 1
-
-    disks = _gcloud_json(gcloud_cli, project,
-                        ["compute", "disks", "list"])
-    for d in disks:
-        name = d.get("name", "")
-        if not name:
-            continue
-        labels = d.get("labels") or {}
-        env = _env_from_labels(labels) or _env_from_name(name)
-        zone = (d.get("zone") or "").rsplit("/", 1)[-1]
-        props = {
-            "size_gb": d.get("sizeGb", "0"),
-            "type": (d.get("type") or "").rsplit("/", 1)[-1],
-            "status": d.get("status", ""),
-            "labels": labels,
-        }
-        _insert_resource(conn, "compute", name, env, props,
-                         project, zone or "global",
-                         "gcp:compute:Disk")
-        count += 1
-
-    stats.discovered += count
-    stats.inserted += count
-    return count
+Build = Callable[[Gcp, dict], "CloudResource | None"]
 
 
-def _import_storage(conn, stats, *, project, region, gcloud_cli) -> int:
-    """Cloud Storage buckets."""
-    buckets = _gcloud_json(gcloud_cli, project, ["storage", "buckets", "list"])
-    count = 0
-    for b in buckets:
-        name = b.get("name", "")
-        if not name:
-            continue
-        labels = b.get("labels") or {}
-        env = _env_from_labels(labels) or _env_from_name(name)
-        props = {
-            "location": b.get("location", ""),
-            "storage_class": b.get("storageClass", ""),
-            "created": b.get("timeCreated", ""),
-            "versioning": (b.get("versioning") or {}).get("enabled", False),
-            "labels": labels,
-        }
-        _insert_resource(conn, "storage", name, env, props,
-                         project, b.get("location", "") or "global",
-                         "gcp:storage:Bucket")
-        count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
+def _list(command: str, build: Build) -> Callable[[Gcp], Iterator[CloudResource]]:
+    def load(gcp: Gcp) -> Iterator[CloudResource]:
+        for resource in gcp.each(gcp.call(*command.split()), lambda item: build(gcp, item)):
+            if gcp.in_region(resource.location):
+                yield resource
+    return load
 
 
-def _import_sql(conn, stats, *, project, region, gcloud_cli) -> int:
-    """Cloud SQL instances."""
-    instances = _gcloud_json(gcloud_cli, project, ["sql", "instances", "list"])
-    count = 0
-    for inst in instances:
-        name = inst.get("name", "")
-        if not name:
-            continue
-        env = _env_from_name(name)
-        ip = ""
-        for addr in inst.get("ipAddresses") or []:
-            if addr.get("type") == "PRIMARY":
-                ip = addr.get("ipAddress", "")
-                break
-        props = {
-            "database_version": inst.get("databaseVersion", ""),
-            "tier": (inst.get("settings") or {}).get("tier", ""),
-            "state": inst.get("state", ""),
-            "region": inst.get("region", ""),
-            "endpoint": ip,
-            "connection_name": inst.get("connectionName", ""),
-        }
-        _insert_resource(conn, "sql", name, env, props,
-                         project, inst.get("region", "") or "global",
-                         "gcp:sqladmin:Instance")
-        count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
+def _part(name: Any, collection: str) -> str:
+    """`_part("projects/p/locations/r/functions/f", "locations")` -> "r"."""
+    parts = str(name or "").split("/")
+    return parts[parts.index(collection) + 1] if collection in parts[:-1] else ""
 
 
-def _import_gke(conn, stats, *, project, region, gcloud_cli) -> int:
-    """GKE clusters + node pools."""
-    clusters = _gcloud_json(gcloud_cli, project,
-                            ["container", "clusters", "list"])
-    count = 0
-    for c in clusters:
-        name = c.get("name", "")
-        if not name:
-            continue
-        labels = c.get("resourceLabels") or {}
-        env = _env_from_labels(labels) or _env_from_name(name)
-        loc = c.get("location", "")
-        props = {
-            "current_node_count": c.get("currentNodeCount", 0),
-            "status": c.get("status", ""),
-            "endpoint": c.get("endpoint", ""),
-            "master_version": c.get("currentMasterVersion", ""),
-            "labels": labels,
-        }
-        _insert_resource(conn, "gke", name, env, props,
-                         project, loc or "global",
-                         "gcp:container:Cluster")
-        count += 1
-        # Node pools.
-        for pool in c.get("nodePools") or []:
-            pname = pool.get("name", "")
-            if not pname:
+def _instance(gcp: Gcp, inst: dict) -> CloudResource:
+    nics = rows(inst, "networkInterfaces")
+    public = [dig(a, "natIP") for n in nics for a in rows(n, "accessConfigs")]
+    zone = last_part(dig(inst, "zone"))
+    # inst["metadata"] holds startup scripts and keys. It is never read.
+    return CloudResource(
+        "gcp:compute:Instance", inst["name"], zone, tags=inst.get("labels"),
+        ids={"internal_ip": next((dig(n, "networkIP") for n in nics), ""),
+             "public_ip": next(iter(public), ""), "zone": zone, "self_link": dig(inst, "selfLink")},
+        props={"machine_type": last_part(dig(inst, "machineType")), "status": dig(inst, "status")},
+        auto_created="goog-gke-node" in dig(inst, "labels", {}),
+        uses={"disks": [dig(d, "source") for d in rows(inst, "disks")]})
+
+
+def _disk(gcp: Gcp, disk: dict) -> CloudResource:
+    return CloudResource(
+        "gcp:compute:Disk", disk["name"], last_part(dig(disk, "zone") or dig(disk, "region")),
+        tags=disk.get("labels"), ids={"self_link": dig(disk, "selfLink")},
+        props={"size_gb": dig(disk, "sizeGb", "0"), "type": last_part(dig(disk, "type")),
+               "status": dig(disk, "status")})
+
+
+def _bucket(gcp: Gcp, bucket: dict) -> CloudResource:
+    # gcloud prints snake_case; the API, and gcloud --raw, print camelCase.
+    return CloudResource(
+        "gcp:storage:Bucket", bucket["name"], dig(bucket, "location").lower(),
+        tags=bucket.get("labels"), ids={"bucket_name": bucket["name"]},
+        props={"storage_class": dig(bucket, "default_storage_class") or dig(bucket, "storageClass"),
+               "created": dig(bucket, "creation_time") or dig(bucket, "timeCreated"),
+               "versioning": bool(dig(bucket, "versioning_enabled")
+                                  or dig(bucket, "versioning.enabled")),
+               "location": dig(bucket, "location")})
+
+
+def _sql_instance(gcp: Gcp, inst: dict) -> CloudResource:
+    ips = {dig(a, "type"): dig(a, "ipAddress") for a in rows(inst, "ipAddresses")}
+    return CloudResource(
+        "gcp:sqladmin:Instance", inst["name"], dig(inst, "region"),
+        tags=dig(inst, "settings.userLabels", {}),
+        ids={"endpoint": ips.get("PRIMARY") or ips.get("PRIVATE") or "",
+             "private_ip": ips.get("PRIVATE", ""), "hostnames": [h for h in (inst.get("dnsName"),) if h],
+             "connection_name": dig(inst, "connectionName")},
+        props=pick(inst, database_version="databaseVersion", tier="settings.tier", state="state"))
+
+
+def _gke_cluster(gcp: Gcp, cluster: dict) -> CloudResource:
+    return CloudResource(
+        "gcp:container:Cluster", cluster["name"], _place(cluster),
+        tags=cluster.get("resourceLabels"),
+        ids={"endpoint": dig(cluster, "endpoint"), "self_link": dig(cluster, "selfLink"),
+             "path": f"projects/{gcp.project}/locations/{_place(cluster)}/clusters/{cluster['name']}"},
+        props=pick(cluster, current_node_count="currentNodeCount", status="status",
+                   master_version="currentMasterVersion"))
+
+
+def _place(item: dict) -> str:
+    return dig(item, "location") or last_part(dig(item, "zone")) or "global"
+
+
+def _node_pools(gcp: Gcp) -> Iterator[CloudResource]:
+    for cluster in gcp.call("container", "clusters", "list"):
+        with gcp.guard():
+            parent = _gke_cluster(gcp, cluster)
+            if not gcp.in_region(parent.location):
                 continue
-            ppath = f"{name}/{pname}"
-            _insert_resource(conn, "gke", ppath, env, {
-                "cluster": name,
-                "machine_type": (pool.get("config") or {}).get("machineType", ""),
-                "initial_node_count": pool.get("initialNodeCount", 0),
-                "status": pool.get("status", ""),
-            }, project, loc or "global", "gcp:container:NodePool")
-            count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
+
+            def build(pool: dict) -> CloudResource:
+                return CloudResource(
+                    "gcp:container:NodePool", pool["name"], parent.location,
+                    key=f"{parent.ids['path']}/nodePools/{pool['name']}", tags=parent.tags,
+                    props={"cluster": parent.name}
+                    | pick(pool, machine_type="config.machineType", status="status",
+                           initial_node_count="initialNodeCount"),
+                    uses={"cluster": parent.ids["path"]})
+            yield from gcp.each(rows(cluster, "nodePools"), build)
 
 
-def _import_functions(conn, stats, *, project, region, gcloud_cli) -> int:
-    """Cloud Functions."""
-    fns = _gcloud_json(gcloud_cli, project, ["functions", "list"])
-    count = 0
-    for f in fns:
-        full = f.get("name", "")
-        name = full.rsplit("/", 1)[-1] if "/" in full else full
-        if not name:
-            continue
-        labels = f.get("labels") or {}
-        env = _env_from_labels(labels) or _env_from_name(name)
-        props = {
-            "runtime": f.get("runtime", "") or (f.get("buildConfig") or {}).get("runtime", ""),
-            "status": f.get("state", "") or f.get("status", ""),
-            "url": f.get("url", "") or (f.get("serviceConfig") or {}).get("uri", ""),
-            "labels": labels,
-        }
-        _insert_resource(conn, "functions", name, env, props,
-                         project, region or "global",
-                         "gcp:cloudfunctions:Function")
-        count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
+def _function(gcp: Gcp, fn: dict) -> CloudResource:
+    # Environment variables are left out: they hold secrets.
+    name = fn["name"]
+    return CloudResource(
+        "gcp:cloudfunctions:Function", last_part(name), _part(name, "locations") or "global",
+        tags=fn.get("labels"),
+        ids={"path": name, "url": dig(fn, "url") or dig(fn, "serviceConfig.uri")
+             or dig(fn, "httpsTrigger.url")},
+        props={"runtime": dig(fn, "runtime") or dig(fn, "buildConfig.runtime"),
+               "status": dig(fn, "state") or dig(fn, "status")})
 
 
-def _import_run(conn, stats, *, project, region, gcloud_cli) -> int:
-    """Cloud Run services."""
-    services = _gcloud_json(gcloud_cli, project, ["run", "services", "list"])
-    count = 0
-    for s in services:
-        meta = s.get("metadata") or {}
-        name = meta.get("name", "") or s.get("name", "").rsplit("/", 1)[-1]
-        if not name:
-            continue
-        labels = meta.get("labels") or s.get("labels") or {}
-        env = _env_from_labels(labels) or _env_from_name(name)
-        props = {
-            "url": s.get("uri", "") or (s.get("status") or {}).get("url", ""),
-            "region": s.get("region", "") or meta.get("namespace", ""),
-            "labels": labels,
-        }
-        _insert_resource(conn, "run", name, env, props,
-                         project, props.get("region") or "global",
-                         "gcp:run:Service")
-        count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
+def _run_service(gcp: Gcp, service: dict) -> CloudResource:
+    labels = dig(service, "metadata.labels", {})
+    # metadata.namespace is the project number, not the region.
+    region = labels.get("cloud.googleapis.com/location") or dig(service, "region") or "global"
+    return CloudResource(
+        "gcp:run:Service", dig(service, "metadata.name") or last_part(service["name"]), region,
+        tags=labels, ids={"url": dig(service, "status.url") or dig(service, "uri"),
+                          "hostnames": [u for u in dig(service, "urls", []) if u]})
 
 
-def _import_pubsub(conn, stats, *, project, region, gcloud_cli) -> int:
-    """Pub/Sub topics + subscriptions."""
-    count = 0
-    topics = _gcloud_json(gcloud_cli, project, ["pubsub", "topics", "list"])
-    for t in topics:
-        full = t.get("name", "")
-        name = full.rsplit("/", 1)[-1]
-        if not name:
-            continue
-        env = _env_from_name(name)
-        props = {"arn": full, "labels": t.get("labels") or {}}
-        _insert_resource(conn, "pubsub", name, env, props,
-                         project, "global", "gcp:pubsub:Topic")
-        count += 1
-
-    subs = _gcloud_json(gcloud_cli, project,
-                        ["pubsub", "subscriptions", "list"])
-    for s in subs:
-        full = s.get("name", "")
-        name = full.rsplit("/", 1)[-1]
-        if not name:
-            continue
-        env = _env_from_name(name)
-        props = {
-            "arn": full,
-            "topic": (s.get("topic") or "").rsplit("/", 1)[-1],
-            "ack_deadline_seconds": s.get("ackDeadlineSeconds", 0),
-        }
-        _insert_resource(conn, "pubsub", name, env, props,
-                         project, "global", "gcp:pubsub:Subscription")
-        count += 1
-
-    stats.discovered += count
-    stats.inserted += count
-    return count
+def _topic(gcp: Gcp, topic: dict) -> CloudResource:
+    return CloudResource("gcp:pubsub:Topic", last_part(topic["name"]), tags=topic.get("labels"),
+                         ids={"path": topic["name"]})
 
 
-def _import_bigquery(conn, stats, *, project, region, gcloud_cli) -> int:
-    """BigQuery datasets — `bq ls` via gcloud doesn't exist, use `bq` directly."""
-    # gcloud has `gcloud alpha bq`, but `bq ls --format=json` is more reliable.
+def _subscription(gcp: Gcp, sub: dict) -> CloudResource:
+    topic = dig(sub, "topic")
+    return CloudResource(
+        "gcp:pubsub:Subscription", last_part(sub["name"]), tags=sub.get("labels"),
+        ids={"path": sub["name"]}, uses={"topic": topic},
+        props={"topic": last_part(topic), "ack_deadline_seconds": dig(sub, "ackDeadlineSeconds", 0),
+               "push_endpoint": dig(sub, "pushConfig.pushEndpoint").split("?", 1)[0]})
+
+
+def _datasets(gcp: Gcp) -> Iterator[CloudResource]:
+    bq = find_cli_beside("bq", gcp.cli)
+    # bq stops at 50 rows unless told otherwise, and says nothing about it.
+    found = rows(gcp.json([bq, "--headless", "--format=json", f"--project_id={gcp.project}", "ls",
+                           f"--max_results={_BQ_LIMIT}"], "bq ls"))
+    if len(found) == _BQ_LIMIT:
+        gcp.problems.append(f"bq ls: only the first {_BQ_LIMIT} datasets were listed")
+
+    def build(dataset: dict) -> CloudResource:
+        name = dig(dataset, "datasetReference.datasetId") or dataset["id"].rsplit(":", 1)[-1]
+        return CloudResource(
+            "gcp:bigquery:Dataset", name, dig(dataset, "location").lower(), tags=dataset.get("labels"),
+            ids={"dataset_id": f"{gcp.project}.{name}"},
+            props=pick(dataset, location="location", creation_time="creationTime"))
+    for resource in gcp.each(found, build):
+        if gcp.in_region(resource.location):
+            yield resource
+
+
+def find_cli_beside(name: str, other: str) -> str:
     try:
-        result = subprocess.run(
-            ["bq", "ls", "--format=json", "--project_id", project],
-            capture_output=True, text=True, timeout=60,
-        )
-        if result.returncode != 0:
-            raise _GcloudError(f"bq ls failed: {result.stderr.strip()[:200]}")
-        datasets = json.loads(result.stdout or "[]")
-    except (subprocess.TimeoutExpired, FileNotFoundError, json.JSONDecodeError) as exc:
-        raise _GcloudError(f"bq ls: {exc}")
-
-    count = 0
-    for ds in datasets:
-        ref = ds.get("datasetReference") or {}
-        name = ref.get("datasetId", "")
-        if not name:
-            continue
-        env = _env_from_name(name)
-        labels = ds.get("labels") or {}
-        props = {
-            "location": ds.get("location", ""),
-            "creation_time": ds.get("creationTime", ""),
-            "labels": labels,
-        }
-        _insert_resource(conn, "bigquery", name, env, props,
-                         project, ds.get("location", "") or "global",
-                         "gcp:bigquery:Dataset")
-        count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
+        return find_cli(name, "")
+    except SessionError:
+        raise CliError(f"{name} not found. It is part of the Google Cloud SDK, next to {other}: "
+                       f"`gcloud components install {name}`.") from None
 
 
-def _import_iam(conn, stats, *, project, region, gcloud_cli) -> int:
-    """Service accounts."""
-    accounts = _gcloud_json(gcloud_cli, project,
-                            ["iam", "service-accounts", "list"])
-    count = 0
-    for a in accounts:
-        name = a.get("email", "") or a.get("displayName", "")
-        if not name:
-            continue
-        env = _env_from_name(name)
-        props = {
-            "unique_id": a.get("uniqueId", ""),
-            "email": a.get("email", ""),
-            "display_name": a.get("displayName", ""),
-            "disabled": a.get("disabled", False),
-        }
-        _insert_resource(conn, "iam", name, env, props,
-                         project, "global", "gcp:iam:ServiceAccount")
-        count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
+def _service_account(gcp: Gcp, account: dict) -> CloudResource:
+    email = account["email"]
+    return CloudResource(
+        "gcp:iam:ServiceAccount", email, ids={"email": email, "unique_id": dig(account, "uniqueId")},
+        props={"display_name": dig(account, "displayName"),
+               "disabled": dig(account, "disabled", False)},
+        auto_created=email.endswith(("-compute@developer.gserviceaccount.com",
+                                     "@appspot.gserviceaccount.com")))
 
 
-def _import_network(conn, stats, *, project, region, gcloud_cli) -> int:
-    """VPC networks + subnetworks + firewall rules."""
-    count = 0
-    for kind, args, gcp_kind in (
-        ("Network", ["compute", "networks", "list"], "gcp:compute:Network"),
-        ("Subnet", ["compute", "networks", "subnets", "list"], "gcp:compute:Subnetwork"),
-        ("Firewall", ["compute", "firewall-rules", "list"], "gcp:compute:Firewall"),
-    ):
-        items = _gcloud_json(gcloud_cli, project, args)
-        for item in items:
-            name = item.get("name", "")
-            if not name:
-                continue
-            env = _env_from_name(name)
-            props = {k: v for k, v in item.items()
-                     if k in ("ipCidrRange", "network", "region", "direction",
-                              "priority", "sourceRanges", "targetTags",
-                              "autoCreateSubnetworks", "routingConfig")}
-            _insert_resource(conn, "network", name, env, props,
-                             project, item.get("region", "") or "global",
-                             gcp_kind)
-            count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
+def _network(gcp: Gcp, item: dict) -> CloudResource:
+    return CloudResource("gcp:compute:Network", item["name"], ids={"self_link": dig(item, "selfLink")},
+                         props=pick(item, autoCreateSubnetworks="autoCreateSubnetworks",
+                                    routingConfig="routingConfig"),
+                         auto_created=item["name"] == "default")
 
 
-def _import_dns(conn, stats, *, project, region, gcloud_cli) -> int:
-    """Cloud DNS managed zones."""
-    zones = _gcloud_json(gcloud_cli, project, ["dns", "managed-zones", "list"])
-    count = 0
-    for z in zones:
-        name = z.get("name", "")
-        if not name:
-            continue
-        env = _env_from_name(name)
-        props = {
-            "dns_name": z.get("dnsName", ""),
-            "visibility": z.get("visibility", ""),
-            "labels": z.get("labels") or {},
-        }
-        _insert_resource(conn, "dns", name, env, props,
-                         project, "global", "gcp:dns:ManagedZone")
-        count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
+def _subnetwork(gcp: Gcp, item: dict) -> CloudResource:
+    return CloudResource(
+        "gcp:compute:Subnetwork", item["name"], last_part(dig(item, "region")) or "global",
+        ids={"self_link": dig(item, "selfLink")},
+        props={"ipCidrRange": dig(item, "ipCidrRange"), "network": last_part(dig(item, "network"))},
+        uses={"network": dig(item, "network")}, auto_created=item["name"] == "default")
 
 
-def _import_secrets(conn, stats, *, project, region, gcloud_cli) -> int:
-    """Secret Manager + Memorystore (Redis)."""
-    count = 0
-    try:
-        secrets = _gcloud_json(gcloud_cli, project,
-                               ["secrets", "list"])
-        for s in secrets:
-            full = s.get("name", "")
-            name = full.rsplit("/", 1)[-1]
-            if not name:
-                continue
-            env = _env_from_name(name)
-            props = {
-                "arn": full,
-                "created": s.get("createTime", ""),
-                "labels": s.get("labels") or {},
-            }
-            _insert_resource(conn, "secrets", name, env, props,
-                             project, "global", "gcp:secretmanager:Secret")
-            count += 1
-    except _GcloudError:
-        pass
-
-    try:
-        redis = _gcloud_json(gcloud_cli, project,
-                            ["redis", "instances", "list", "--region", region or "us-central1"])
-        for r in redis:
-            full = r.get("name", "")
-            name = full.rsplit("/", 1)[-1]
-            if not name:
-                continue
-            env = _env_from_name(name)
-            props = {
-                "host": r.get("host", ""),
-                "port": r.get("port", 0),
-                "memory_size_gb": r.get("memorySizeGb", 0),
-                "tier": r.get("tier", ""),
-                "endpoint": f"{r.get('host', '')}:{r.get('port', 0)}",
-            }
-            _insert_resource(conn, "secrets", name, env, props,
-                             project, r.get("locationId", "") or "global",
-                             "gcp:redis:Instance")
-            count += 1
-    except _GcloudError:
-        pass
-
-    stats.discovered += count
-    stats.inserted += count
-    return count
+def _firewall(gcp: Gcp, item: dict) -> CloudResource:
+    return CloudResource(
+        "gcp:compute:Firewall", item["name"], ids={"self_link": dig(item, "selfLink")},
+        props=pick(item, direction="direction", priority="priority", sourceRanges="sourceRanges",
+                   targetTags="targetTags") | {"network": last_part(dig(item, "network"))},
+        uses={"network": dig(item, "network")}, auto_created=item["name"].startswith("default-allow-"))
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-class _GcloudError(Exception):
-    pass
+def _managed_zone(gcp: Gcp, zone: dict) -> CloudResource:
+    return CloudResource("gcp:dns:ManagedZone", zone["name"], tags=zone.get("labels"),
+                         ids={"zone_name": dig(zone, "dnsName").rstrip(".")},
+                         props=pick(zone, visibility="visibility"))
 
 
-def _gcloud_default_project(gcloud_cli: str) -> str:
-    try:
-        result = subprocess.run(
-            [gcloud_cli, "config", "get-value", "project"],
-            capture_output=True, text=True, timeout=10,
-        )
-        return result.stdout.strip()
-    except Exception:
-        return ""
+def _secret(gcp: Gcp, secret: dict) -> CloudResource:
+    # The listing names the project by number; code usually names it by id.
+    name = last_part(secret["name"])
+    return CloudResource(
+        "gcp:secretmanager:Secret", name, tags=secret.get("labels"),
+        ids={"path": secret["name"], "paths": [f"projects/{gcp.project}/secrets/{name}"]},
+        props=pick(secret, created="createTime"))
 
 
-def _gcloud_json(gcloud_cli: str, project: str, args: list[str]) -> list:
-    """Run a gcloud subcommand, parse JSON. Raises _GcloudError."""
-    argv = [gcloud_cli] + args + [
-        "--project", project, "--format=json", "--quiet",
-    ]
-    try:
-        result = subprocess.run(argv, capture_output=True, text=True, timeout=60)
-    except subprocess.TimeoutExpired:
-        raise _GcloudError(f"timeout: {' '.join(argv)}")
-    if result.returncode != 0:
-        err = (result.stderr or result.stdout or "").strip().splitlines()
-        msg = err[-1] if err else f"gcloud exited {result.returncode}"
-        raise _GcloudError(f"{' '.join(args)}: {msg}")
-    try:
-        out = json.loads(result.stdout or "[]")
-        if isinstance(out, list):
-            return out
-        return out.get("items") or []
-    except json.JSONDecodeError as exc:
-        raise _GcloudError(f"non-JSON output from {' '.join(args)}: {exc}")
+def _redis(gcp: Gcp) -> Iterator[CloudResource]:
+    def build(inst: dict) -> CloudResource:
+        name = inst["name"]
+        host, port = dig(inst, "host"), dig(inst, "port", 0)
+        return CloudResource(
+            "gcp:redis:Instance", last_part(name), _part(name, "locations") or "global",
+            tags=inst.get("labels"),
+            ids={"path": name, "endpoint": f"{host}:{port}" if host else "", "host": host},
+            props=pick(inst, port="port", memory_size_gb="memorySizeGb", tier="tier"))
+    # This listing insists on a region; "-" is the API's word for all of them.
+    yield from gcp.each(gcp.call("redis", "instances", "list", f"--region={gcp.region or '-'}"), build)
 
 
-def _gcp_first_internal_ip(inst: dict) -> str:
-    for iface in inst.get("networkInterfaces") or []:
-        if iface.get("networkIP"):
-            return iface["networkIP"]
-    return ""
-
-
-# Same env-inference helpers as aws_import, parameterized over labels.
-def _env_from_labels(labels: dict) -> str:
-    for key in ("environment", "env", "stage", "tier"):
-        v = str(labels.get(key, "")).strip().lower()
-        if v in ("prod", "production", "live"):
-            return "production"
-        if v in ("stag", "staging", "preprod", "uat"):
-            return "staging"
-        if v in ("dev", "develop", "development", "test", "sandbox"):
-            return "dev"
-        if v:
-            return v
-    return ""
-
-
-def _env_from_name(name: str) -> str:
-    n = name.lower()
-    for hint in ("prod", "production"):
-        if hint in n:
-            return "production"
-    for hint in ("staging", "preprod", "uat"):
-        if hint in n:
-            return "staging"
-    for hint in ("dev", "develop", "sandbox", "test"):
-        if hint in n:
-            return "dev"
-    return ""
-
-
-def _tier_for_env(env: str) -> str:
-    if env == "production":
-        return RISK_RED
-    if env == "staging":
-        return RISK_ORANGE
-    return RISK_GREEN
-
-
-def _insert_resource(conn, service, name, env, props, project, region, kind) -> None:
-    """Same shape as aws_import._insert_resource, parameterized for GCP."""
-    file_path = _VIRTUAL_PATH_TEMPLATE.format(
-        project=project, region=region, service=service,
-    )
-    now = datetime.now(timezone.utc).isoformat()
-    upsert_file(conn, FileRow(
-        path=file_path, project_path="",
-        name=f"gcp:{service}", extension="",
-        size_bytes=0, content_hash=f"gcp:{project}:{region}:{service}",
-        modified_at=now, risk_tier=_tier_for_env(env),
-    ))
-    tier = _tier_for_env(env)
-    props_with_provenance = dict(props)
-    props_with_provenance["discovered_from"] = "gcloud-cli"
-    props_with_provenance["project"] = project
-    props_with_provenance["region"] = region
-    uid = resource_uid(kind, name, region, file_path)
-    upsert_resource(conn, ResourceRow(
-        uid=uid, file_path=file_path, kind=kind,
-        name=name, namespace=region, environment=env, risk_tier=tier,
-        properties=props_with_provenance,
-        context_snippet=f"discovered in {project}/{region} via gcloud-cli",
-    ))
-    upsert_edge(conn, EdgeSpec(
-        src_kind="resource", src_id=uid,
-        dst_kind="technology", dst_id="gcp",
-        rel_type="USES",
-    ))
+SERVICES: dict[str, tuple[Listing, ...]] = {
+    "compute": (
+        Listing(("gcp:compute:Instance",), _list("compute instances list", _instance)),
+        Listing(("gcp:compute:Disk",), _list("compute disks list", _disk))),
+    "storage": (Listing(("gcp:storage:Bucket",), _list("storage buckets list", _bucket)),),
+    "sql": (Listing(("gcp:sqladmin:Instance",), _list("sql instances list", _sql_instance)),),
+    "gke": (
+        Listing(("gcp:container:Cluster",), _list("container clusters list", _gke_cluster)),
+        Listing(("gcp:container:NodePool",), _node_pools)),
+    "functions": (Listing(("gcp:cloudfunctions:Function",), _list("functions list", _function)),),
+    "run": (Listing(("gcp:run:Service",), _list("run services list", _run_service)),),
+    "pubsub": (
+        Listing(("gcp:pubsub:Topic",), _list("pubsub topics list", _topic)),
+        Listing(("gcp:pubsub:Subscription",), _list("pubsub subscriptions list", _subscription))),
+    "bigquery": (Listing(("gcp:bigquery:Dataset",), _datasets),),
+    "iam": (Listing(("gcp:iam:ServiceAccount",),
+                    _list("iam service-accounts list", _service_account)),),
+    "network": (
+        Listing(("gcp:compute:Network",), _list("compute networks list", _network)),
+        Listing(("gcp:compute:Subnetwork",), _list("compute networks subnets list", _subnetwork)),
+        Listing(("gcp:compute:Firewall",), _list("compute firewall-rules list", _firewall))),
+    "dns": (Listing(("gcp:dns:ManagedZone",), _list("dns managed-zones list", _managed_zone)),),
+    "secrets": (
+        Listing(("gcp:secretmanager:Secret",), _list("secrets list", _secret)),
+        Listing(("gcp:redis:Instance",), _redis)),
+}

@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main, master]
 
+permissions:
+  contents: read
+
 jobs:
   test:
     name: Tests (${{ matrix.os }} / Python ${{ matrix.python }})
@@ -14,14 +17,15 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        python: ["3.11", "3.12"]
+        python: ["3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
           cache: pip
+          cache-dependency-path: pyproject.toml
 
       - name: Install
         run: |
@@ -30,29 +34,26 @@ jobs:
 
       - name: Ruff lint
         run: ruff check engram tests
-        continue-on-error: false
 
       - name: Pytest
-        run: pytest -v --tb=short
+        run: pytest --tb=short
 
-      - name: MCP server on the 1.x SDK (Linux only)
+      - name: MCP server on the 1.x SDK
         if: matrix.os == 'ubuntu-latest'
         run: |
           pip install "mcp<2"
-          pytest -v --tb=short tests/test_mcp_wire.py
+          pytest --tb=short tests/test_mcp_wire.py
 
-      - name: End-to-end smoke (Linux only)
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          bash tests/build_fixture.sh /tmp/engram_fixture
-          ENGRAM_DATA_DIR=/tmp/engram_ci_db engram init
-          ENGRAM_DATA_DIR=/tmp/engram_ci_db engram index --path /tmp/engram_fixture --force
-          ENGRAM_DATA_DIR=/tmp/engram_ci_db engram assess "terraform destroy" "datatalks_prod_db" | tee /tmp/assess.out
-          grep -q "BLOCK" /tmp/assess.out
-          grep -q "production" /tmp/assess.out
-          ENGRAM_DATA_DIR=/tmp/engram_ci_db engram emit-agents-md --target /tmp/engram_fixture/AGENTS.md
-          ENGRAM_DATA_DIR=/tmp/engram_ci_db engram check-drift --target /tmp/engram_fixture/AGENTS.md
-          ENGRAM_DATA_DIR=/tmp/engram_ci_db engram label --apply
-          grep -q "engram.io/risk-tier" /tmp/engram_fixture/infra/prod/k8s/payments-deployment.yaml
-          ENGRAM_DATA_DIR=/tmp/engram_ci_db engram unlabel --apply
-          ! grep -q "engram.io/" /tmp/engram_fixture/infra/prod/k8s/payments-deployment.yaml
+  package:
+    # What a user gets from PyPI, not what the checkout happens to contain.
+    name: Built wheel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install build && python -m build
+      - run: python -m venv /tmp/clean && /tmp/clean/bin/pip install dist/*.whl
+      - name: End-to-end smoke
+        run: PATH="/tmp/clean/bin:$PATH" bash tests/smoke.sh

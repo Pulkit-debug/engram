@@ -1,1252 +1,767 @@
-"""AWS resource discovery via the AWS CLI.
+"""Discover AWS resources through the user's own `aws` CLI.
 
-Shells out to `aws <service> describe-*` for each requested kind, parses
-the JSON output, and inserts Resources into the graph. The user must have
-the AWS CLI installed and authenticated (`aws configure`). Engram itself
-never calls AWS.
-
-Supported kinds (v0.2):
-  rds       — RDS DB instances + Aurora clusters
-  ec2       — EC2 instances + EBS volumes
-  s3        — S3 buckets
-  eks       — EKS clusters
-  lambda    — Lambda functions
-  elb       — Application/Network load balancers
-  ecs       — ECS clusters + services
-  sqs       — SQS queues
-  sns       — SNS topics
-  dynamodb  — DynamoDB tables
-
-Each discovered resource becomes a Resource of kind `aws:<service>:<type>`
-with:
-  - environment inferred from tags (`Environment`/`env`/`stage`) or name suffix
-  - risk_tier derived from environment
-  - properties carrying the most useful raw fields (ARN, region, instance
-    class, etc.) for downstream querying.
+Engram never sees AWS credentials: `aws` authenticates, Engram parses its JSON.
+`SERVICES` maps each `--kinds` word to the listings behind it. Most listings are
+one paginated command. The CLI follows pagination itself unless a service's own
+paging flag is passed, so none is, except where an operation has no paginator.
 """
 
 from __future__ import annotations
 
-import json
-import logging
 import os
-import shutil
+import re
 import sqlite3
-import subprocess
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from typing import Any, Callable
+from typing import Any, Callable, Iterable, Iterator
 
-from engram.graph import (
-    EdgeSpec, FileRow, ResourceRow,
-    resource_uid, upsert_edge, upsert_file, upsert_resource,
-    upsert_technology, RISK_GREEN, RISK_ORANGE, RISK_RED,
+from engram.cloud.common import (
+    CliError,
+    CloudImportStats,
+    CloudResource,
+    Importer,
+    Listing,
+    SessionError,
+    check_argument,
+    dig,
+    environment_for,
+    find_cli,
+    last_part,
+    pick,
+    rows,
+    run_cli,
+    tag_map,
 )
 
-logger = logging.getLogger(__name__)
+_REGION = re.compile(r"[a-z]{2,}(?:-[a-z]+)+-\d")
+_FALLBACK_REGION = "us-east-1"
+_INSTALL_HINT = ("AWS CLI not found. Install it (https://aws.amazon.com/cli/) and run "
+                 "`aws configure` or `aws sso login`.")
 
 
-# A virtual file path representing "this AWS account" so the graph FK to
-# `file` is satisfied. Stored in the file table once per account/region.
-_VIRTUAL_PATH_TEMPLATE = "aws://{account}/{region}/{service}"
+class Aws(Importer):
+    source = "aws-cli"
+    technology = "aws"
 
+    def __init__(self, conn: sqlite3.Connection, stats: CloudImportStats, *, cli: str,
+                 region: str | None, profile: str | None) -> None:
+        super().__init__(conn, stats)
+        self.cli = cli
+        self.profile = profile
+        self._tags: dict[str, dict[str, dict[str, str]]] = {}
+        try:
+            identity = self.call("sts", "get-caller-identity", region=region or "")
+        except CliError as exc:
+            raise SessionError(f"{str(exc).rstrip('.')}. Check the login with `aws configure` or `aws sso login`"
+                               + (f" (profile {profile})." if profile else ".")) from exc
+        self.account = str(dig(identity, "Account", "unknown"))
+        self.partition = (dig(identity, "Arn").split(":") + ["", ""])[1] or "aws"
+        self.location = self.region = region or self._configured_region()
+        stats.scope = f"account {self.account}, {self.region}"
 
-@dataclass
-class CloudImportStats:
-    discovered: int = 0
-    inserted: int = 0
-    skipped: int = 0
-    errors: list[tuple[str, str]] = field(default_factory=list)  # (kind, reason)
-    per_kind: dict[str, int] = field(default_factory=dict)
+    def _configured_region(self) -> str:
+        found = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or ""
+        if not found:
+            try:
+                found = run_cli([self.cli, "configure", "get", "region", *self._profile()],
+                                "configure get region").strip()
+            except CliError:           # exits 1 when nothing is set
+                found = ""
+        if _REGION.fullmatch(found):
+            return found
+        self.warn(f"No AWS region is configured, so this looked in {_FALLBACK_REGION} only. "
+                  "Pass --region to look elsewhere.")
+        return _FALLBACK_REGION
 
+    def _profile(self) -> list[str]:
+        return ["--profile", self.profile] if self.profile else []
 
-# ---------------------------------------------------------------------------
-# Public entrypoint
-# ---------------------------------------------------------------------------
+    def call(self, *args: str, region: str | None = None) -> dict:
+        region = self.region if region is None else region
+        argv = [self.cli, *args, "--output", "json"]
+        if region:
+            argv += ["--region", region]
+        answer = self.json(argv + self._profile(), " ".join(args[:2]))
+        return answer if isinstance(answer, dict) else {}
+
+    def arn(self, service: str, rest: str, region: str | None = None) -> str:
+        region = self.region if region is None else region
+        return f"arn:{self.partition}:{service}:{region}:{self.account}:{rest}"
+
+    def tags(self, arn: str, region: str | None = None) -> dict[str, str]:
+        """Tags of a resource whose own listing leaves them out."""
+        region = region or self.region
+        if region not in self._tags:
+            found: list[dict] = []
+            try:
+                found = rows(self.call("resourcegroupstaggingapi", "get-resources", region=region),
+                             "ResourceTagMappingList")
+            except SessionError:
+                raise
+            except CliError as exc:
+                self.warn(f"Some environments may be missing: no tags for {region} ({exc}).")
+            self._tags[region] = {dig(r, "ResourceARN"): tag_map(r.get("Tags")) for r in found}
+        return self._tags[region].get(arn, {})
+
+    def scope(self, resource: CloudResource) -> dict[str, str]:
+        return {"account": self.account, "region": resource.location}
+
+    def file_path(self, service: str, resource: CloudResource) -> str:
+        return f"aws://{self.account}/{resource.location}/{service}"
+
+    def scan_path(self, service: str, listing: Listing) -> str:
+        return f"aws://{self.account}/{'global' if listing.everywhere else self.region}/{service}"
+
+    def covers(self, service: str, listing: Listing, file_path: str, location: str) -> bool:
+        if service == "s3":            # buckets used to be stored once per --region
+            return file_path.startswith(f"aws://{self.account}/") and file_path.endswith("/s3")
+        return file_path == self.scan_path(service, listing)
+
 
 def import_aws(
     conn: sqlite3.Connection,
     *,
-    kinds: list[str],
+    kinds: Iterable[str],
     region: str | None = None,
     profile: str | None = None,
     aws_cli: str = "aws",
 ) -> CloudImportStats:
-    """Discover AWS resources and insert them into the graph.
-
-    Args:
-        conn:    open sqlite3 connection.
-        kinds:   list of {"rds","ec2","s3","eks","lambda","elb","ecs","sqs","sns","dynamodb"}.
-        region:  AWS region (or None to use default from CLI config).
-        profile: AWS profile name (or None to use default).
-        aws_cli: path or name of the aws CLI.
-
-    Returns: stats dict.
-    """
+    """Import the given kinds (keys of SERVICES) from one account and region."""
     stats = CloudImportStats()
-
-    if not shutil.which(aws_cli):
-        stats.errors.append(("__cli__", f"AWS CLI not found at '{aws_cli}'. "
-                             f"Install: https://aws.amazon.com/cli/"))
-        return stats
-
-    # Resolve account ID once for the virtual file path.
-    account = _aws_account_id(aws_cli, profile)
-    if not account:
-        stats.errors.append(("__cli__", "AWS CLI authenticated check failed "
-                             "(`aws sts get-caller-identity`). Run `aws configure` first."))
-        return stats
-
-    region = region or _aws_default_region(aws_cli, profile)
-
-    importers: dict[str, Callable] = {
-        # Original 10 (v0.2)
-        "rds":      _import_rds,
-        "ec2":      _import_ec2,
-        "s3":       _import_s3,
-        "eks":      _import_eks,
-        "lambda":   _import_lambda,
-        "elb":      _import_elb,
-        "ecs":      _import_ecs,
-        "sqs":      _import_sqs,
-        "sns":      _import_sns,
-        "dynamodb": _import_dynamodb,
-        # v0.3: network + access + secrets surface
-        "vpc":      _import_vpc,
-        "subnet":   _import_subnet,
-        "sg":       _import_security_groups,
-        "iam":      _import_iam,
-        "secrets":  _import_secrets,
-        "route53":  _import_route53,
-        # v0.4: customer-facing + state + security
-        "cloudfront":  _import_cloudfront,
-        "apigateway":  _import_apigateway,
-        "asg":         _import_asg,
-        "ebs":         _import_ebs,
-        "elasticache": _import_elasticache,
-        "logs":        _import_cloudwatch_logs,
-        "alarms":      _import_cloudwatch_alarms,
-        "events":      _import_eventbridge,
-        "stepfunctions": _import_stepfunctions,
-        "kms":         _import_kms,
-        "acm":         _import_acm,
-        "cognito":     _import_cognito,
-        "kinesis":     _import_kinesis,
-        "opensearch":  _import_opensearch,
-        "redshift":    _import_redshift,
-        "waf":         _import_waf,
-    }
-
-    for kind in kinds:
-        if kind not in importers:
-            stats.errors.append((kind, f"unknown kind. Supported: {sorted(importers)}"))
-            continue
-        try:
-            n = importers[kind](conn, stats, account=account, region=region,
-                                profile=profile, aws_cli=aws_cli)
-            stats.per_kind[kind] = n
-        except _AwsCliError as exc:
-            stats.errors.append((kind, str(exc)))
-
-    upsert_technology(conn, "aws", "cloud")
-
-    # Post-pass: wire USES edges from captured _attachments to the
-    # corresponding SG / Subnet / VPC / IAM Resources, if any of them
-    # were also discovered in this run (or were already in the graph).
     try:
-        from engram.inference.cloud_attachments import link_cloud_attachments
-        link_cloud_attachments(conn)
-    except Exception as exc:
-        logger.warning("cloud-attachment linking failed: %s", exc)
-
+        cli = find_cli(aws_cli, _INSTALL_HINT)
+        for value, what in ((region, "--region"), (profile, "--profile")):
+            if value:
+                check_argument(value, what, cli)
+        Aws(conn, stats, cli=cli, region=region, profile=profile).run(SERVICES, kinds)
+    except CliError as exc:
+        stats.errors.append(("aws", str(exc)))
     return stats
 
 
 # ---------------------------------------------------------------------------
-# Importers (per-service)
+# Listings.
 # ---------------------------------------------------------------------------
 
-def _import_rds(conn, stats, *, account, region, profile, aws_cli) -> int:
-    out = _aws_json(aws_cli, profile, region,
-                    ["rds", "describe-db-instances"])
-    count = 0
-    for db in out.get("DBInstances", []):
-        name = db.get("DBInstanceIdentifier", "")
-        if not name:
-            continue
-        tags = _tags_to_dict(db.get("TagList") or [])
-        env = _env_from_tags(tags) or _env_from_name(name)
-        # Capture attachment IDs so _link_attachments() can wire USES edges.
-        sg_ids = [g.get("VpcSecurityGroupId", "") for g in (db.get("VpcSecurityGroups") or [])]
-        subnet_ids = [
-            s.get("SubnetIdentifier", "")
-            for s in ((db.get("DBSubnetGroup") or {}).get("Subnets") or [])
-        ]
-        props = {
-            "arn": db.get("DBInstanceArn", ""),
-            "engine": db.get("Engine", ""),
-            "engine_version": db.get("EngineVersion", ""),
-            "instance_class": db.get("DBInstanceClass", ""),
-            "status": db.get("DBInstanceStatus", ""),
-            "multi_az": db.get("MultiAZ", False),
-            "endpoint": (db.get("Endpoint") or {}).get("Address", ""),
-            "_attachments": {
-                "security_group_ids": [s for s in sg_ids if s],
-                "subnet_ids": [s for s in subnet_ids if s],
-                "db_subnet_group": (db.get("DBSubnetGroup") or {}).get("DBSubnetGroupName", ""),
-            },
-        }
-        _insert_resource(conn, "rds", name, env, props, account, region, "aws:rds:DBInstance")
-        count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
-
-
-def _import_ec2(conn, stats, *, account, region, profile, aws_cli) -> int:
-    out = _aws_json(aws_cli, profile, region,
-                    ["ec2", "describe-instances"])
-    count = 0
-    for reservation in out.get("Reservations", []):
-        for inst in reservation.get("Instances", []):
-            instance_id = inst.get("InstanceId", "")
-            tags = _tags_to_dict(inst.get("Tags") or [])
-            name = tags.get("Name") or instance_id
-            if not name:
-                continue
-            env = _env_from_tags(tags) or _env_from_name(name)
-            sg_ids = [g.get("GroupId", "") for g in (inst.get("SecurityGroups") or [])]
-            iam_profile = (inst.get("IamInstanceProfile") or {}).get("Arn", "")
-            props = {
-                "instance_id": instance_id,
-                "instance_type": inst.get("InstanceType", ""),
-                "state": (inst.get("State") or {}).get("Name", ""),
-                "private_ip": inst.get("PrivateIpAddress", ""),
-                "vpc_id": inst.get("VpcId", ""),
-                "subnet_id": inst.get("SubnetId", ""),
-                "tags": tags,
-                "_attachments": {
-                    "security_group_ids": [s for s in sg_ids if s],
-                    "subnet_ids": [inst.get("SubnetId", "")] if inst.get("SubnetId") else [],
-                    "vpc_ids": [inst.get("VpcId", "")] if inst.get("VpcId") else [],
-                    "iam_instance_profile_arn": iam_profile,
-                },
-            }
-            _insert_resource(conn, "ec2", name, env, props, account, region, "aws:ec2:Instance")
-            count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
-
-
-def _import_s3(conn, stats, *, account, region, profile, aws_cli) -> int:
-    out = _aws_json(aws_cli, profile, region,
-                    ["s3api", "list-buckets"])
-    count = 0
-    for bkt in out.get("Buckets", []):
-        name = bkt.get("Name", "")
-        if not name:
-            continue
-        env = _env_from_name(name)
-        props = {"created": bkt.get("CreationDate", "")}
-        _insert_resource(conn, "s3", name, env, props, account, region, "aws:s3:Bucket")
-        count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
-
-
-def _import_eks(conn, stats, *, account, region, profile, aws_cli) -> int:
-    out = _aws_json(aws_cli, profile, region, ["eks", "list-clusters"])
-    count = 0
-    for cname in out.get("clusters", []):
-        # Describe each for env-from-tags.
-        details = _aws_json(aws_cli, profile, region,
-                            ["eks", "describe-cluster", "--name", cname])
-        c = details.get("cluster", {})
-        tags = c.get("tags") or {}  # already dict for EKS
-        env = _env_from_tags(tags) or _env_from_name(cname)
-        props = {
-            "arn": c.get("arn", ""),
-            "version": c.get("version", ""),
-            "status": c.get("status", ""),
-            "endpoint": c.get("endpoint", ""),
-            "tags": tags,
-        }
-        _insert_resource(conn, "eks", cname, env, props, account, region, "aws:eks:Cluster")
-        count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
-
-
-def _import_lambda(conn, stats, *, account, region, profile, aws_cli) -> int:
-    out = _aws_json(aws_cli, profile, region, ["lambda", "list-functions"])
-    count = 0
-    for fn in out.get("Functions", []):
-        name = fn.get("FunctionName", "")
-        if not name:
-            continue
-        env = _env_from_name(name)
-        props = {
-            "arn": fn.get("FunctionArn", ""),
-            "runtime": fn.get("Runtime", ""),
-            "handler": fn.get("Handler", ""),
-            "memory_size": fn.get("MemorySize", 0),
-            "timeout": fn.get("Timeout", 0),
-        }
-        _insert_resource(conn, "lambda", name, env, props, account, region, "aws:lambda:Function")
-        count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
-
-
-def _import_elb(conn, stats, *, account, region, profile, aws_cli) -> int:
-    out = _aws_json(aws_cli, profile, region,
-                    ["elbv2", "describe-load-balancers"])
-    count = 0
-    for lb in out.get("LoadBalancers", []):
-        name = lb.get("LoadBalancerName", "")
-        if not name:
-            continue
-        env = _env_from_name(name)
-        props = {
-            "arn": lb.get("LoadBalancerArn", ""),
-            "type": lb.get("Type", ""),
-            "scheme": lb.get("Scheme", ""),
-            "dns_name": lb.get("DNSName", ""),
-        }
-        _insert_resource(conn, "elb", name, env, props, account, region, "aws:elbv2:LoadBalancer")
-        count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
-
-
-def _import_ecs(conn, stats, *, account, region, profile, aws_cli) -> int:
-    out = _aws_json(aws_cli, profile, region, ["ecs", "list-clusters"])
-    count = 0
-    for arn in out.get("clusterArns", []):
-        name = arn.rsplit("/", 1)[-1]
-        env = _env_from_name(name)
-        _insert_resource(conn, "ecs", name, env, {"arn": arn},
-                         account, region, "aws:ecs:Cluster")
-        count += 1
-        # Services in the cluster.
-        svc_out = _aws_json(aws_cli, profile, region,
-                            ["ecs", "list-services", "--cluster", name])
-        for svc_arn in svc_out.get("serviceArns", []):
-            svc_name = svc_arn.rsplit("/", 1)[-1]
-            _insert_resource(conn, "ecs", svc_name, env,
-                             {"cluster": name, "arn": svc_arn},
-                             account, region, "aws:ecs:Service")
-            count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
-
-
-def _import_sqs(conn, stats, *, account, region, profile, aws_cli) -> int:
-    out = _aws_json(aws_cli, profile, region, ["sqs", "list-queues"])
-    count = 0
-    for url in out.get("QueueUrls", []) or []:
-        name = url.rsplit("/", 1)[-1]
-        env = _env_from_name(name)
-        _insert_resource(conn, "sqs", name, env, {"url": url},
-                         account, region, "aws:sqs:Queue")
-        count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
-
-
-def _import_sns(conn, stats, *, account, region, profile, aws_cli) -> int:
-    out = _aws_json(aws_cli, profile, region, ["sns", "list-topics"])
-    count = 0
-    for topic in out.get("Topics", []):
-        arn = topic.get("TopicArn", "")
-        name = arn.rsplit(":", 1)[-1]
-        if not name:
-            continue
-        env = _env_from_name(name)
-        _insert_resource(conn, "sns", name, env, {"arn": arn},
-                         account, region, "aws:sns:Topic")
-        count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
-
-
-def _import_dynamodb(conn, stats, *, account, region, profile, aws_cli) -> int:
-    out = _aws_json(aws_cli, profile, region, ["dynamodb", "list-tables"])
-    count = 0
-    for table_name in out.get("TableNames", []):
-        env = _env_from_name(table_name)
-        _insert_resource(conn, "dynamodb", table_name, env, {},
-                         account, region, "aws:dynamodb:Table")
-        count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
-
-
-# ---------------------------------------------------------------------------
-# v0.3 — Network + access + secrets surface
-# ---------------------------------------------------------------------------
-
-def _import_vpc(conn, stats, *, account, region, profile, aws_cli) -> int:
-    """VPCs. The top of the network blast-radius tree."""
-    out = _aws_json(aws_cli, profile, region, ["ec2", "describe-vpcs"])
-    count = 0
-    for vpc in out.get("Vpcs", []):
-        vpc_id = vpc.get("VpcId", "")
-        tags = _tags_to_dict(vpc.get("Tags") or [])
-        name = tags.get("Name") or vpc_id
-        if not name:
-            continue
-        env = _env_from_tags(tags) or _env_from_name(name)
-        props = {
-            "vpc_id": vpc_id,
-            "cidr_block": vpc.get("CidrBlock", ""),
-            "is_default": vpc.get("IsDefault", False),
-            "state": vpc.get("State", ""),
-            "tags": tags,
-        }
-        _insert_resource(conn, "vpc", name, env, props, account, region, "aws:ec2:VPC")
-        count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
-
-
-def _import_subnet(conn, stats, *, account, region, profile, aws_cli) -> int:
-    out = _aws_json(aws_cli, profile, region, ["ec2", "describe-subnets"])
-    count = 0
-    for sn in out.get("Subnets", []):
-        subnet_id = sn.get("SubnetId", "")
-        tags = _tags_to_dict(sn.get("Tags") or [])
-        name = tags.get("Name") or subnet_id
-        if not name:
-            continue
-        env = _env_from_tags(tags) or _env_from_name(name)
-        props = {
-            "subnet_id": subnet_id,
-            "vpc_id": sn.get("VpcId", ""),
-            "cidr_block": sn.get("CidrBlock", ""),
-            "availability_zone": sn.get("AvailabilityZone", ""),
-            "tags": tags,
-        }
-        _insert_resource(conn, "subnet", name, env, props, account, region, "aws:ec2:Subnet")
-        count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
-
-
-def _import_security_groups(conn, stats, *, account, region, profile, aws_cli) -> int:
-    """Security groups. Deleting one orphans every service depending on it."""
-    out = _aws_json(aws_cli, profile, region, ["ec2", "describe-security-groups"])
-    count = 0
-    for sg in out.get("SecurityGroups", []):
-        sg_id = sg.get("GroupId", "")
-        sg_name = sg.get("GroupName", "")
-        tags = _tags_to_dict(sg.get("Tags") or [])
-        # Prefer Name tag, then GroupName, then GroupId.
-        name = tags.get("Name") or sg_name or sg_id
-        if not name:
-            continue
-        env = _env_from_tags(tags) or _env_from_name(name)
-        # Summarize ingress / egress rules count (full rules are noisy in props).
-        ingress = sg.get("IpPermissions") or []
-        egress = sg.get("IpPermissionsEgress") or []
-        props = {
-            "group_id": sg_id,
-            "group_name": sg_name,
-            "vpc_id": sg.get("VpcId", ""),
-            "description": sg.get("Description", ""),
-            "ingress_rule_count": len(ingress),
-            "egress_rule_count": len(egress),
-            "tags": tags,
-        }
-        _insert_resource(conn, "sg", name, env, props,
-                         account, region, "aws:ec2:SecurityGroup")
-        count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
-
-
-def _import_iam(conn, stats, *, account, region, profile, aws_cli) -> int:
-    """IAM roles. (Region-independent — IAM is global; we use 'global' as namespace.)"""
-    # IAM is a global service; the --region argument is meaningless here.
-    out = _aws_json(aws_cli, profile, None, ["iam", "list-roles"])
-    count = 0
-    for role in out.get("Roles", []):
-        name = role.get("RoleName", "")
-        if not name:
-            continue
-        env = _env_from_name(name)
-        props = {
-            "arn": role.get("Arn", ""),
-            "role_id": role.get("RoleId", ""),
-            "path": role.get("Path", ""),
-            "create_date": role.get("CreateDate", ""),
-        }
-        # Use 'global' as the region/namespace marker for IAM.
-        _insert_resource(conn, "iam", name, env, props,
-                         account, "global", "aws:iam:Role")
-        count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
-
-
-def _import_secrets(conn, stats, *, account, region, profile, aws_cli) -> int:
-    """SecretsManager + SSM Parameter Store — the AWS-native env-var equivalent."""
-    count = 0
-
-    # SecretsManager.
-    out = _aws_json(aws_cli, profile, region,
-                    ["secretsmanager", "list-secrets"])
-    for sec in out.get("SecretList", []):
-        name = sec.get("Name", "")
-        if not name:
-            continue
-        env = _env_from_name(name)
-        props = {
-            "arn": sec.get("ARN", ""),
-            "description": sec.get("Description", ""),
-            "last_changed": sec.get("LastChangedDate", ""),
-            "tags": _tags_to_dict(sec.get("Tags") or []),
-        }
-        _insert_resource(conn, "secrets", name, env, props,
-                         account, region, "aws:secretsmanager:Secret")
-        count += 1
-
-    # SSM Parameter Store (best-effort; some accounts won't have any).
-    try:
-        out = _aws_json(aws_cli, profile, region,
-                        ["ssm", "describe-parameters"])
-        for p in out.get("Parameters", []):
-            name = p.get("Name", "")
-            if not name:
-                continue
-            env = _env_from_name(name)
-            props = {
-                "type": p.get("Type", ""),
-                "tier": p.get("Tier", ""),
-                "last_modified": p.get("LastModifiedDate", ""),
-                "version": p.get("Version", 0),
-            }
-            _insert_resource(conn, "secrets", name, env, props,
-                             account, region, "aws:ssm:Parameter")
-            count += 1
-    except _AwsCliError:
-        # SSM may not be available; not fatal.
-        pass
-
-    stats.discovered += count
-    stats.inserted += count
-    return count
-
-
-def _import_route53(conn, stats, *, account, region, profile, aws_cli) -> int:
-    """Route53 zones + record sets. DNS is the biggest blind spot in click-ops shops.
-
-    Endpoints from RDS / ELB / CloudFront ultimately flow through Route53 records.
-    Indexing them lets value_match.py connect env-var hostnames to the resources
-    behind them.
-    """
-    # Route53 is global; the --region argument is ignored.
-    out = _aws_json(aws_cli, profile, None, ["route53", "list-hosted-zones"])
-    count = 0
-    for zone in out.get("HostedZones", []):
-        zone_id = zone.get("Id", "").rsplit("/", 1)[-1]
-        name = (zone.get("Name") or "").rstrip(".")
-        if not name:
-            continue
-        env = _env_from_name(name)
-        zone_props = {
-            "zone_id": zone_id,
-            "private_zone": zone.get("Config", {}).get("PrivateZone", False),
-            "record_count": zone.get("ResourceRecordSetCount", 0),
-        }
-        _insert_resource(conn, "route53", name, env, zone_props,
-                         account, "global", "aws:route53:HostedZone")
-        count += 1
-
-        # Drill into record sets (best-effort; can be slow on large zones).
-        try:
-            rs_out = _aws_json(
-                aws_cli, profile, None,
-                ["route53", "list-resource-record-sets", "--hosted-zone-id", zone_id],
-            )
-            for rrset in rs_out.get("ResourceRecordSets", []):
-                rec_name = (rrset.get("Name") or "").rstrip(".")
-                rec_type = rrset.get("Type", "")
-                if not rec_name or rec_type not in ("A", "AAAA", "CNAME", "ALIAS"):
-                    continue
-                # Pull the actual values — these are what env vars match against.
-                values: list[str] = []
-                for rr in rrset.get("ResourceRecords") or []:
-                    if isinstance(rr, dict) and rr.get("Value"):
-                        values.append(rr["Value"])
-                alias_target = rrset.get("AliasTarget")
-                if alias_target and alias_target.get("DNSName"):
-                    values.append(alias_target["DNSName"].rstrip("."))
-                record_env = _env_from_name(rec_name)
-                rec_props = {
-                    "record_type": rec_type,
-                    "ttl": rrset.get("TTL", 0),
-                    "dns_name": rec_name,
-                    "values": values,
-                    "alias": bool(alias_target),
-                }
-                # Critically: store the *value* (target hostname) in dns_name
-                # so value_match.py can link env vars pointing at it.
-                _insert_resource(conn, "route53", rec_name, record_env, rec_props,
-                                 account, "global", f"aws:route53:RecordSet:{rec_type}")
-                count += 1
-        except _AwsCliError:
-            pass
-
-    stats.discovered += count
-    stats.inserted += count
-    return count
-
-
-# ---------------------------------------------------------------------------
-# v0.4 — Customer-facing surface + state + security
-# ---------------------------------------------------------------------------
-
-def _import_cloudfront(conn, stats, *, account, region, profile, aws_cli) -> int:
-    """CloudFront distributions. Customer-facing CDN. Global service."""
-    out = _aws_json(aws_cli, profile, None, ["cloudfront", "list-distributions"])
-    dlist = (out.get("DistributionList") or {}).get("Items") or []
-    count = 0
-    for d in dlist:
-        dist_id = d.get("Id", "")
-        name = d.get("DomainName", "") or dist_id
-        if not name:
-            continue
-        env = _env_from_name(name)
-        props = {
-            "id": dist_id,
-            "arn": d.get("ARN", ""),
-            "domain_name": d.get("DomainName", ""),
-            "status": d.get("Status", ""),
-            "enabled": d.get("Enabled", False),
-            "price_class": d.get("PriceClass", ""),
-        }
-        _insert_resource(conn, "cloudfront", name, env, props,
-                         account, "global", "aws:cloudfront:Distribution")
-        count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
-
-
-def _import_apigateway(conn, stats, *, account, region, profile, aws_cli) -> int:
-    """API Gateway REST APIs + HTTP APIs (v2)."""
-    count = 0
-    # REST APIs.
-    try:
-        rest_out = _aws_json(aws_cli, profile, region, ["apigateway", "get-rest-apis"])
-        for api in rest_out.get("items", []):
-            name = api.get("name", "") or api.get("id", "")
-            if not name:
-                continue
-            env = _env_from_name(name)
-            props = {
-                "id": api.get("id", ""),
-                "endpoint_configuration": api.get("endpointConfiguration", {}),
-                "created_date": api.get("createdDate", ""),
-            }
-            _insert_resource(conn, "apigateway", name, env, props,
-                             account, region, "aws:apigateway:RestApi")
-            count += 1
-    except _AwsCliError:
-        pass
-
-    # HTTP / WebSocket APIs.
-    try:
-        v2_out = _aws_json(aws_cli, profile, region, ["apigatewayv2", "get-apis"])
-        for api in v2_out.get("Items", []):
-            name = api.get("Name", "") or api.get("ApiId", "")
-            if not name:
-                continue
-            env = _env_from_name(name)
-            props = {
-                "id": api.get("ApiId", ""),
-                "protocol_type": api.get("ProtocolType", ""),
-                "api_endpoint": api.get("ApiEndpoint", ""),
-            }
-            _insert_resource(conn, "apigateway", name, env, props,
-                             account, region, "aws:apigatewayv2:Api")
-            count += 1
-    except _AwsCliError:
-        pass
-
-    stats.discovered += count
-    stats.inserted += count
-    return count
-
-
-def _import_asg(conn, stats, *, account, region, profile, aws_cli) -> int:
-    """Auto Scaling Groups + Launch Templates."""
-    count = 0
-    # ASGs.
-    try:
-        out = _aws_json(aws_cli, profile, region,
-                        ["autoscaling", "describe-auto-scaling-groups"])
-        for asg in out.get("AutoScalingGroups", []):
-            name = asg.get("AutoScalingGroupName", "")
-            if not name:
-                continue
-            tags = _tags_to_dict(asg.get("Tags") or [])
-            env = _env_from_tags(tags) or _env_from_name(name)
-            props = {
-                "arn": asg.get("AutoScalingGroupARN", ""),
-                "desired": asg.get("DesiredCapacity", 0),
-                "min": asg.get("MinSize", 0),
-                "max": asg.get("MaxSize", 0),
-                "launch_template": (asg.get("LaunchTemplate") or {}).get("LaunchTemplateName", ""),
-                "vpc_zone_identifier": asg.get("VPCZoneIdentifier", ""),
-                "tags": tags,
-            }
-            _insert_resource(conn, "asg", name, env, props,
-                             account, region, "aws:autoscaling:Group")
-            count += 1
-    except _AwsCliError:
-        pass
-
-    # Launch Templates.
-    try:
-        out = _aws_json(aws_cli, profile, region,
-                        ["ec2", "describe-launch-templates"])
-        for lt in out.get("LaunchTemplates", []):
-            name = lt.get("LaunchTemplateName", "") or lt.get("LaunchTemplateId", "")
-            if not name:
-                continue
-            tags = _tags_to_dict(lt.get("Tags") or [])
-            env = _env_from_tags(tags) or _env_from_name(name)
-            props = {
-                "id": lt.get("LaunchTemplateId", ""),
-                "default_version": lt.get("DefaultVersionNumber", 0),
-                "latest_version": lt.get("LatestVersionNumber", 0),
-                "tags": tags,
-            }
-            _insert_resource(conn, "asg", name, env, props,
-                             account, region, "aws:ec2:LaunchTemplate")
-            count += 1
-    except _AwsCliError:
-        pass
-
-    stats.discovered += count
-    stats.inserted += count
-    return count
-
-
-def _import_ebs(conn, stats, *, account, region, profile, aws_cli) -> int:
-    """EBS Volumes — holds state independently from EC2."""
-    out = _aws_json(aws_cli, profile, region, ["ec2", "describe-volumes"])
-    count = 0
-    for vol in out.get("Volumes", []):
-        vol_id = vol.get("VolumeId", "")
-        tags = _tags_to_dict(vol.get("Tags") or [])
-        name = tags.get("Name") or vol_id
-        if not name:
-            continue
-        env = _env_from_tags(tags) or _env_from_name(name)
-        attachments = vol.get("Attachments") or []
-        props = {
-            "volume_id": vol_id,
-            "size_gb": vol.get("Size", 0),
-            "volume_type": vol.get("VolumeType", ""),
-            "state": vol.get("State", ""),
-            "encrypted": vol.get("Encrypted", False),
-            "attached_instance": attachments[0].get("InstanceId", "") if attachments else "",
-            "availability_zone": vol.get("AvailabilityZone", ""),
-            "tags": tags,
-        }
-        _insert_resource(conn, "ebs", name, env, props,
-                         account, region, "aws:ec2:Volume")
-        count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
-
-
-def _import_elasticache(conn, stats, *, account, region, profile, aws_cli) -> int:
-    """ElastiCache: Redis + Memcached."""
-    count = 0
-    # CacheClusters (Memcached + Redis non-cluster-mode).
-    try:
-        out = _aws_json(aws_cli, profile, region,
-                        ["elasticache", "describe-cache-clusters"])
-        for cluster in out.get("CacheClusters", []):
-            name = cluster.get("CacheClusterId", "")
-            if not name:
-                continue
-            env = _env_from_name(name)
-            props = {
-                "arn": cluster.get("ARN", ""),
-                "engine": cluster.get("Engine", ""),
-                "engine_version": cluster.get("EngineVersion", ""),
-                "node_type": cluster.get("CacheNodeType", ""),
-                "num_nodes": cluster.get("NumCacheNodes", 0),
-                "status": cluster.get("CacheClusterStatus", ""),
-                "endpoint": (cluster.get("ConfigurationEndpoint") or {}).get("Address", ""),
-            }
-            _insert_resource(conn, "elasticache", name, env, props,
-                             account, region, "aws:elasticache:CacheCluster")
-            count += 1
-    except _AwsCliError:
-        pass
-
-    # Replication Groups (Redis cluster mode).
-    try:
-        out = _aws_json(aws_cli, profile, region,
-                        ["elasticache", "describe-replication-groups"])
-        for rg in out.get("ReplicationGroups", []):
-            name = rg.get("ReplicationGroupId", "")
-            if not name:
-                continue
-            env = _env_from_name(name)
-            props = {
-                "arn": rg.get("ARN", ""),
-                "description": rg.get("Description", ""),
-                "status": rg.get("Status", ""),
-                "endpoint": (rg.get("ConfigurationEndpoint") or {}).get("Address", ""),
-                "cluster_enabled": rg.get("ClusterEnabled", False),
-            }
-            _insert_resource(conn, "elasticache", name, env, props,
-                             account, region, "aws:elasticache:ReplicationGroup")
-            count += 1
-    except _AwsCliError:
-        pass
-
-    stats.discovered += count
-    stats.inserted += count
-    return count
-
-
-def _import_cloudwatch_logs(conn, stats, *, account, region, profile, aws_cli) -> int:
-    """CloudWatch Log Groups."""
-    out = _aws_json(aws_cli, profile, region, ["logs", "describe-log-groups"])
-    count = 0
-    for lg in out.get("logGroups", []):
-        name = lg.get("logGroupName", "")
-        if not name:
-            continue
-        env = _env_from_name(name)
-        props = {
-            "arn": lg.get("arn", ""),
-            "retention_days": lg.get("retentionInDays", 0),
-            "stored_bytes": lg.get("storedBytes", 0),
-            "kms_key_id": lg.get("kmsKeyId", ""),
-        }
-        _insert_resource(conn, "logs", name, env, props,
-                         account, region, "aws:logs:LogGroup")
-        count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
-
-
-def _import_cloudwatch_alarms(conn, stats, *, account, region, profile, aws_cli) -> int:
-    """CloudWatch metric alarms. Deleting these hides incidents."""
-    out = _aws_json(aws_cli, profile, region, ["cloudwatch", "describe-alarms"])
-    count = 0
-    for a in out.get("MetricAlarms", []):
-        name = a.get("AlarmName", "")
-        if not name:
-            continue
-        env = _env_from_name(name)
-        props = {
-            "arn": a.get("AlarmArn", ""),
-            "state": a.get("StateValue", ""),
-            "metric_name": a.get("MetricName", ""),
-            "namespace": a.get("Namespace", ""),
-            "threshold": a.get("Threshold", 0),
-            "comparison": a.get("ComparisonOperator", ""),
-            "actions_enabled": a.get("ActionsEnabled", False),
-        }
-        _insert_resource(conn, "alarms", name, env, props,
-                         account, region, "aws:cloudwatch:Alarm")
-        count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
-
-
-def _import_eventbridge(conn, stats, *, account, region, profile, aws_cli) -> int:
-    """EventBridge rules. Async fan-out; deletion cascades."""
-    out = _aws_json(aws_cli, profile, region, ["events", "list-rules"])
-    count = 0
-    for rule in out.get("Rules", []):
-        name = rule.get("Name", "")
-        if not name:
-            continue
-        env = _env_from_name(name)
-        props = {
-            "arn": rule.get("Arn", ""),
-            "state": rule.get("State", ""),
-            "schedule_expression": rule.get("ScheduleExpression", ""),
-            "event_pattern": rule.get("EventPattern", ""),
-        }
-        _insert_resource(conn, "events", name, env, props,
-                         account, region, "aws:events:Rule")
-        count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
-
-
-def _import_stepfunctions(conn, stats, *, account, region, profile, aws_cli) -> int:
-    """Step Functions state machines. Orchestration; high-impact deletion."""
-    out = _aws_json(aws_cli, profile, region, ["stepfunctions", "list-state-machines"])
-    count = 0
-    for sm in out.get("stateMachines", []):
-        name = sm.get("name", "")
-        if not name:
-            continue
-        env = _env_from_name(name)
-        props = {
-            "arn": sm.get("stateMachineArn", ""),
-            "type": sm.get("type", ""),
-            "creation_date": sm.get("creationDate", ""),
-        }
-        _insert_resource(conn, "stepfunctions", name, env, props,
-                         account, region, "aws:states:StateMachine")
-        count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
-
-
-def _import_kms(conn, stats, *, account, region, profile, aws_cli) -> int:
-    """KMS keys. Deleting one renders data unreadable. CRITICAL."""
-    out = _aws_json(aws_cli, profile, region, ["kms", "list-keys"])
-    count = 0
-    for key in out.get("Keys", []):
-        key_id = key.get("KeyId", "")
-        if not key_id:
-            continue
-        # Most KMS keys don't have a friendly name; pull aliases best-effort.
-        name = key_id
-        env = ""
-        try:
-            aliases = _aws_json(aws_cli, profile, region,
-                                ["kms", "list-aliases", "--key-id", key_id])
-            alias_list = aliases.get("Aliases") or []
-            if alias_list:
-                alias_name = alias_list[0].get("AliasName", "") or ""
-                if alias_name.startswith("alias/"):
-                    alias_name = alias_name[6:]
-                if alias_name:
-                    name = alias_name
-                    env = _env_from_name(name)
-        except _AwsCliError:
-            pass
-
-        props = {
-            "key_id": key_id,
-            "arn": key.get("KeyArn", ""),
-        }
-        _insert_resource(conn, "kms", name, env, props,
-                         account, region, "aws:kms:Key")
-        count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
-
-
-def _import_acm(conn, stats, *, account, region, profile, aws_cli) -> int:
-    """ACM certificates. Deleting one breaks HTTPS for whatever uses it."""
-    out = _aws_json(aws_cli, profile, region, ["acm", "list-certificates"])
-    count = 0
-    for cert in out.get("CertificateSummaryList", []):
-        domain = cert.get("DomainName", "") or cert.get("CertificateArn", "")
-        if not domain:
-            continue
-        env = _env_from_name(domain)
-        props = {
-            "arn": cert.get("CertificateArn", ""),
-            "domain_name": cert.get("DomainName", ""),
-            "status": cert.get("Status", ""),
-            "type": cert.get("Type", ""),
-            "in_use_by": cert.get("InUse", False),
-        }
-        _insert_resource(conn, "acm", domain, env, props,
-                         account, region, "aws:acm:Certificate")
-        count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
-
-
-def _import_cognito(conn, stats, *, account, region, profile, aws_cli) -> int:
-    """Cognito User Pools. Auth surface; deleting = users locked out."""
-    out = _aws_json(aws_cli, profile, region,
-                    ["cognito-idp", "list-user-pools", "--max-results", "60"])
-    count = 0
-    for pool in out.get("UserPools", []):
-        name = pool.get("Name", "") or pool.get("Id", "")
-        if not name:
-            continue
-        env = _env_from_name(name)
-        props = {
-            "id": pool.get("Id", ""),
-            "creation_date": pool.get("CreationDate", ""),
-            "last_modified_date": pool.get("LastModifiedDate", ""),
-        }
-        _insert_resource(conn, "cognito", name, env, props,
-                         account, region, "aws:cognito:UserPool")
-        count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
-
-
-def _import_kinesis(conn, stats, *, account, region, profile, aws_cli) -> int:
-    """Kinesis Data Streams."""
-    out = _aws_json(aws_cli, profile, region, ["kinesis", "list-streams"])
-    count = 0
-    for stream_name in out.get("StreamNames", []):
-        env = _env_from_name(stream_name)
-        # Could describe-stream for shard count; keeping it cheap.
-        _insert_resource(conn, "kinesis", stream_name, env, {},
-                         account, region, "aws:kinesis:Stream")
-        count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
-
-
-def _import_opensearch(conn, stats, *, account, region, profile, aws_cli) -> int:
-    """OpenSearch / Elasticsearch domains."""
-    out = _aws_json(aws_cli, profile, region,
-                    ["opensearch", "list-domain-names"])
-    count = 0
-    for d in out.get("DomainNames", []):
-        name = d.get("DomainName", "")
-        if not name:
-            continue
-        env = _env_from_name(name)
-        engine_type = d.get("EngineType", "")
-        props = {"engine_type": engine_type}
-        _insert_resource(conn, "opensearch", name, env, props,
-                         account, region, "aws:opensearch:Domain")
-        count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
-
-
-def _import_redshift(conn, stats, *, account, region, profile, aws_cli) -> int:
-    """Redshift clusters. Data warehouse."""
-    out = _aws_json(aws_cli, profile, region,
-                    ["redshift", "describe-clusters"])
-    count = 0
-    for cluster in out.get("Clusters", []):
-        name = cluster.get("ClusterIdentifier", "")
-        if not name:
-            continue
-        tags = _tags_to_dict(cluster.get("Tags") or [])
-        env = _env_from_tags(tags) or _env_from_name(name)
-        props = {
-            "node_type": cluster.get("NodeType", ""),
-            "status": cluster.get("ClusterStatus", ""),
-            "num_nodes": cluster.get("NumberOfNodes", 0),
-            "endpoint": (cluster.get("Endpoint") or {}).get("Address", ""),
-            "encrypted": cluster.get("Encrypted", False),
-            "tags": tags,
-        }
-        _insert_resource(conn, "redshift", name, env, props,
-                         account, region, "aws:redshift:Cluster")
-        count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
-
-
-def _import_waf(conn, stats, *, account, region, profile, aws_cli) -> int:
-    """WAFv2 WebACLs. Security policies; removing one opens a hole."""
-    count = 0
-    for scope in ("REGIONAL", "CLOUDFRONT"):
-        scope_region = None if scope == "CLOUDFRONT" else region
-        try:
-            out = _aws_json(
-                aws_cli, profile, scope_region,
-                ["wafv2", "list-web-acls", "--scope", scope],
-            )
-        except _AwsCliError:
-            continue
-        for acl in out.get("WebACLs", []):
-            name = acl.get("Name", "")
-            if not name:
-                continue
-            env = _env_from_name(name)
-            props = {
-                "arn": acl.get("ARN", ""),
-                "id": acl.get("Id", ""),
-                "scope": scope,
-            }
-            _insert_resource(conn, "waf", name, env, props,
-                             account, scope_region or "global",
-                             "aws:wafv2:WebACL")
-            count += 1
-    stats.discovered += count
-    stats.inserted += count
-    return count
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-class _AwsCliError(Exception):
-    pass
-
-
-def _aws_account_id(aws_cli: str, profile: str | None) -> str | None:
-    try:
-        out = _aws_json(aws_cli, profile, None,
-                        ["sts", "get-caller-identity"])
-        return out.get("Account")
-    except _AwsCliError:
+Build = Callable[[Aws, dict], "CloudResource | None"]
+
+
+def _list(command: str, items: str, build: Build, region: str | None = None,
+          ) -> Callable[[Aws], Iterator[CloudResource]]:
+    """A listing that is one command: run it and build a resource from each item."""
+    def load(aws: Aws) -> Iterator[CloudResource]:
+        found = rows(aws.call(*command.split(), region=region), items)
+        yield from aws.each(found, lambda item: build(aws, item))
+    return load
+
+
+def _pages(aws: Aws, command: str, items: str, token_flag: str, token: str,
+           region: str | None = None) -> Iterator[list[dict]]:
+    """Page by hand, for operations where the AWS CLI does not do it."""
+    after: list[str] = []
+    seen: set[str] = set()
+    while True:
+        page = aws.call(*command.split(), *after, region=region)
+        found = rows(page, items)
+        yield found
+        following = dig(page, token)
+        # WAF sends a marker even with the last page.
+        if not found or not following or following in seen:
+            return
+        seen.add(following)
+        after = [token_flag, following]
+
+
+def _name_tag(tags: Any, otherwise: str) -> str:
+    return tag_map(tags).get("Name", "").strip() or otherwise
+
+
+def _db_instance(aws: Aws, db: dict) -> CloudResource:
+    arn, cluster = dig(db, "DBInstanceArn"), dig(db, "DBClusterIdentifier")
+    return CloudResource(
+        "aws:rds:DBInstance", db["DBInstanceIdentifier"], tags=db.get("TagList"),
+        ids={"arn": arn, "endpoint": dig(db, "Endpoint.Address")},
+        props=pick(db, engine="Engine", engine_version="EngineVersion", multi_az="MultiAZ",
+                   instance_class="DBInstanceClass", status="DBInstanceStatus",
+                   deletion_protection="DeletionProtection",
+                   db_subnet_group="DBSubnetGroup.DBSubnetGroupName"),
+        uses={"security_group_ids": _ids(db, "VpcSecurityGroups", "VpcSecurityGroupId"),
+              "subnet_ids": _ids(db, "DBSubnetGroup.Subnets", "SubnetIdentifier"),
+              "kms_key_arn": dig(db, "KmsKeyId"),
+              "cluster_arn": arn.rpartition(":db:")[0] + f":cluster:{cluster}" if cluster else ""})
+
+
+def _db_cluster(aws: Aws, db: dict) -> CloudResource:
+    return CloudResource(
+        "aws:rds:DBCluster", db["DBClusterIdentifier"], tags=db.get("TagList"),
+        ids={"arn": dig(db, "DBClusterArn"), "endpoint": dig(db, "Endpoint"),
+             "reader_endpoint": dig(db, "ReaderEndpoint"),
+             "hostnames": dig(db, "CustomEndpoints", [])},
+        props=pick(db, engine="Engine", engine_version="EngineVersion", status="Status",
+                   multi_az="MultiAZ", deletion_protection="DeletionProtection")
+        | {"members": _ids(db, "DBClusterMembers", "DBInstanceIdentifier")},
+        uses={"security_group_ids": _ids(db, "VpcSecurityGroups", "VpcSecurityGroupId"),
+              "kms_key_arn": dig(db, "KmsKeyId")})
+
+
+def _ids(item: dict, path: str, key: str) -> list[str]:
+    return [r[key] for r in rows(item, path) if r.get(key)]
+
+
+def _instances(aws: Aws) -> Iterator[CloudResource]:
+    reservations = rows(aws.call("ec2", "describe-instances"), "Reservations")
+    yield from aws.each((i for r in reservations for i in rows(r, "Instances")), _instance)
+
+
+def _instance(inst: dict) -> CloudResource | None:
+    state = dig(inst, "State.Name")
+    if state in ("terminated", "shutting-down"):     # listed for an hour after they are gone
         return None
+    tags = tag_map(inst.get("Tags"))
+    subnet, vpc = dig(inst, "SubnetId"), dig(inst, "VpcId")
+    return CloudResource(
+        "aws:ec2:Instance", _name_tag(tags, inst["InstanceId"]), key=inst["InstanceId"], tags=tags,
+        ids={"instance_id": inst["InstanceId"], "vpc_id": vpc, "subnet_id": subnet,
+             **pick(inst, private_ip="PrivateIpAddress", public_ip="PublicIpAddress"),
+             "hostnames": [h for h in (inst.get("PrivateDnsName"), inst.get("PublicDnsName")) if h]},
+        props={"instance_type": dig(inst, "InstanceType"), "state": state},
+        auto_created="aws:autoscaling:groupName" in tags,
+        uses={"security_group_ids": _ids(inst, "SecurityGroups", "GroupId"),
+              "subnet_ids": [subnet], "vpc_ids": [vpc],
+              "volume_ids": [dig(b, "Ebs.VolumeId") for b in rows(inst, "BlockDeviceMappings")],
+              "iam_instance_profile_arn": dig(inst, "IamInstanceProfile.Arn")})
 
 
-def _aws_default_region(aws_cli: str, profile: str | None) -> str:
-    """Return the AWS CLI's default region, falling back to us-east-1."""
-    env_region = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION")
-    if env_region:
-        return env_region
+def _buckets(aws: Aws) -> Iterator[CloudResource]:
     try:
-        argv = [aws_cli, "configure", "get", "region"]
-        if profile:
-            argv += ["--profile", profile]
-        result = subprocess.run(argv, capture_output=True, text=True, timeout=10)
-        out = result.stdout.strip()
-        return out or "us-east-1"
-    except Exception:
-        return "us-east-1"
+        # BucketRegion only comes back when the request has a parameter.
+        answer = aws.call("s3api", "list-buckets", "--page-size", "1000")
+    except CliError as exc:
+        if "Unknown options" not in str(exc):
+            raise
+        answer = aws.call("s3api", "list-buckets")   # an older AWS CLI
+    def build(bucket: dict) -> CloudResource:
+        arn = f"arn:{aws.partition}:s3:::{bucket['Name']}"
+        region = dig(bucket, "BucketRegion")
+        return CloudResource(
+            "aws:s3:Bucket", bucket["Name"], tags=aws.tags(arn, region),
+            ids={"arn": arn, "bucket_name": bucket["Name"], "bucket_region": region},
+            props=pick(bucket, creation_date="CreationDate"))
+    yield from aws.each(rows(answer, "Buckets"), build)
 
 
-def _aws_json(aws_cli: str, profile: str | None, region: str | None,
-              args: list[str]) -> dict:
-    """Run an aws CLI subcommand, return parsed JSON. Raises _AwsCliError."""
-    argv = [aws_cli] + args + ["--output", "json"]
-    if region:
-        argv += ["--region", region]
-    if profile:
-        argv += ["--profile", profile]
+def _eks(aws: Aws) -> Iterator[CloudResource]:
+    def build(name: str) -> CloudResource:
+        check_argument(name, "cluster", aws.cli)
+        c = dig(aws.call("eks", "describe-cluster", "--name", name), "cluster", {})
+        return CloudResource(
+            "aws:eks:Cluster", name, tags=c.get("tags"),
+            ids={"arn": dig(c, "arn"), "endpoint": dig(c, "endpoint"),
+                 "vpc_id": dig(c, "resourcesVpcConfig.vpcId")},
+            props=pick(c, version="version", status="status"),
+            uses={"security_group_ids": [*dig(c, "resourcesVpcConfig.securityGroupIds", []),
+                                         dig(c, "resourcesVpcConfig.clusterSecurityGroupId")],
+                  "subnet_ids": dig(c, "resourcesVpcConfig.subnetIds", []),
+                  "role_arn": dig(c, "roleArn")})
+    yield from aws.each(dig(aws.call("eks", "list-clusters"), "clusters", []), build)
+
+
+def _function(aws: Aws, fn: dict) -> CloudResource:
+    # fn["Environment"] holds the function's secrets. It is never read.
+    return CloudResource(
+        "aws:lambda:Function", fn["FunctionName"], tags=aws.tags(dig(fn, "FunctionArn")),
+        ids={"arn": dig(fn, "FunctionArn")},
+        props=pick(fn, runtime="Runtime", handler="Handler", memory_size="MemorySize",
+                   timeout="Timeout"),
+        uses={"security_group_ids": dig(fn, "VpcConfig.SecurityGroupIds", []),
+              "subnet_ids": dig(fn, "VpcConfig.SubnetIds", []), "role_arn": dig(fn, "Role"),
+              "kms_key_arn": dig(fn, "KMSKeyArn")})
+
+
+def _load_balancer(aws: Aws, lb: dict) -> CloudResource:
+    arn = dig(lb, "LoadBalancerArn")
+    return CloudResource(
+        "aws:elbv2:LoadBalancer", lb["LoadBalancerName"], tags=aws.tags(arn),
+        ids={"arn": arn, "dns_name": dig(lb, "DNSName"), "vpc_id": dig(lb, "VpcId")},
+        props=pick(lb, type="Type", scheme="Scheme"),
+        uses={"security_group_ids": dig(lb, "SecurityGroups", []),
+              "subnet_ids": _ids(lb, "AvailabilityZones", "SubnetId")})
+
+
+def _classic_load_balancer(aws: Aws, lb: dict) -> CloudResource:
+    arn = aws.arn("elasticloadbalancing", f"loadbalancer/{lb['LoadBalancerName']}")
+    return CloudResource(
+        "aws:elb:LoadBalancer", lb["LoadBalancerName"], tags=aws.tags(arn),
+        ids={"arn": arn, "dns_name": dig(lb, "DNSName"), "vpc_id": dig(lb, "VPCId")},
+        props={"type": "classic", "scheme": dig(lb, "Scheme")},
+        uses={"security_group_ids": dig(lb, "SecurityGroups", []),
+              "subnet_ids": dig(lb, "Subnets", []),
+              "instance_ids": _ids(lb, "Instances", "InstanceId")})
+
+
+def _ecs_clusters(aws: Aws) -> Iterator[CloudResource]:
+    def build(arn: str) -> CloudResource:
+        return CloudResource("aws:ecs:Cluster", last_part(arn), ids={"arn": arn}, tags=aws.tags(arn))
+    yield from aws.each(dig(aws.call("ecs", "list-clusters"), "clusterArns", []), build)
+
+
+def _ecs_services(aws: Aws) -> Iterator[CloudResource]:
+    for cluster in _ecs_clusters(aws):
+        cluster_arn = cluster.ids["arn"]
+        env = environment_for(tag_map(cluster.tags), cluster.name)
+
+        def build(arn: str) -> CloudResource:
+            return CloudResource(
+                "aws:ecs:Service", last_part(arn), key=arn, ids={"arn": arn}, tags=aws.tags(arn),
+                props={"cluster": cluster.name}, uses={"cluster_arn": cluster_arn}, fallback_env=env)
+
+        with aws.guard():
+            found = aws.call("ecs", "list-services", "--cluster", cluster_arn)
+            yield from aws.each(dig(found, "serviceArns", []), build)
+
+
+def _queues(aws: Aws) -> Iterator[CloudResource]:
+    def build(url: str) -> CloudResource:
+        arn = aws.arn("sqs", last_part(url))
+        return CloudResource("aws:sqs:Queue", last_part(url), tags=aws.tags(arn),
+                             ids={"arn": arn, "queue_url": url})
+    yield from aws.each(dig(aws.call("sqs", "list-queues"), "QueueUrls", []), build)
+
+
+def _topic(aws: Aws, topic: dict) -> CloudResource:
+    arn = topic["TopicArn"]
+    return CloudResource("aws:sns:Topic", arn.rsplit(":", 1)[-1], tags=aws.tags(arn),
+                         ids={"arn": arn, "topic_arn": arn})
+
+
+def _tables(aws: Aws) -> Iterator[CloudResource]:
+    def build(name: str) -> CloudResource:
+        arn = aws.arn("dynamodb", f"table/{name}")
+        return CloudResource("aws:dynamodb:Table", name, ids={"arn": arn}, tags=aws.tags(arn))
+    yield from aws.each(dig(aws.call("dynamodb", "list-tables"), "TableNames", []), build)
+
+
+def _vpc(aws: Aws, vpc: dict) -> CloudResource:
+    return CloudResource(
+        "aws:ec2:VPC", _name_tag(vpc.get("Tags"), vpc["VpcId"]), key=vpc["VpcId"],
+        tags=vpc.get("Tags"), ids={"vpc_id": vpc["VpcId"]}, auto_created=dig(vpc, "IsDefault", False),
+        props=pick(vpc, cidr_block="CidrBlock", state="State")
+        | {"is_default": dig(vpc, "IsDefault", False)})
+
+
+def _subnet(aws: Aws, subnet: dict) -> CloudResource:
+    return CloudResource(
+        "aws:ec2:Subnet", _name_tag(subnet.get("Tags"), subnet["SubnetId"]), key=subnet["SubnetId"],
+        tags=subnet.get("Tags"), auto_created=dig(subnet, "DefaultForAz", False),
+        ids={"subnet_id": subnet["SubnetId"], "vpc_id": dig(subnet, "VpcId"),
+             "arn": dig(subnet, "SubnetArn")},
+        props=pick(subnet, cidr_block="CidrBlock", availability_zone="AvailabilityZone"),
+        uses={"vpc_ids": [dig(subnet, "VpcId")]})
+
+
+def _security_group(aws: Aws, group: dict) -> CloudResource:
+    name = dig(group, "GroupName") or group["GroupId"]
+    return CloudResource(
+        "aws:ec2:SecurityGroup", name, key=group["GroupId"], tags=group.get("Tags"),
+        ids={"group_id": group["GroupId"], "group_name": name, "vpc_id": dig(group, "VpcId")},
+        props={"description": dig(group, "Description"),
+               "ingress_rule_count": len(rows(group, "IpPermissions")),
+               "egress_rule_count": len(rows(group, "IpPermissionsEgress"))},
+        auto_created=name == "default", uses={"vpc_ids": [dig(group, "VpcId")]})
+
+
+def _roles(aws: Aws) -> Iterator[CloudResource]:
+    roles = rows(aws.call("iam", "list-roles"), "Roles")
+    # list-roles has neither tags nor instance profiles.
+    details: dict[str, dict] = {}
     try:
-        result = subprocess.run(argv, capture_output=True, text=True, timeout=60)
-    except subprocess.TimeoutExpired:
-        raise _AwsCliError(f"timeout running: {' '.join(argv)}")
-    if result.returncode != 0:
-        err = (result.stderr or result.stdout or "").strip().splitlines()
-        msg = err[-1] if err else f"aws cli exited {result.returncode}"
-        raise _AwsCliError(f"{' '.join(args)}: {msg}")
-    try:
-        return json.loads(result.stdout or "{}")
-    except json.JSONDecodeError as exc:
-        raise _AwsCliError(f"non-JSON output from {' '.join(args)}: {exc}")
+        answer = aws.call("iam", "get-account-authorization-details", "--filter", "Role")
+        details = {dig(d, "Arn"): d for d in rows(answer, "RoleDetailList")}
+    except SessionError:
+        raise
+    except CliError as exc:
+        aws.warn(f"IAM roles were imported without tags or instance profiles ({exc}).")
+
+    def build(role: dict) -> CloudResource:
+        detail = details.get(dig(role, "Arn"), {})
+        return CloudResource(
+            "aws:iam:Role", role["RoleName"], tags=detail.get("Tags"),
+            ids={"arn": dig(role, "Arn"), "role_id": dig(role, "RoleId"),
+                 "instance_profile_arns": _ids(detail, "InstanceProfileList", "Arn")},
+            props=pick(role, path="Path", create_date="CreateDate"),
+            auto_created=dig(role, "Path").startswith("/aws-service-role/"))
+    yield from aws.each(roles, build)
 
 
-def _tags_to_dict(tags: list) -> dict[str, str]:
-    """AWS tag formats vary: [{"Key":"X","Value":"y"}] or [{"TagKey":"X","TagValue":"y"}]."""
-    out: dict[str, str] = {}
-    for t in tags:
-        if not isinstance(t, dict):
-            continue
-        k = t.get("Key") or t.get("TagKey") or t.get("key")
-        v = t.get("Value") or t.get("TagValue") or t.get("value", "")
-        if k:
-            out[str(k)] = str(v)
-    return out
+def _secret(aws: Aws, secret: dict) -> CloudResource:
+    return CloudResource(
+        "aws:secretsmanager:Secret", secret["Name"], tags=secret.get("Tags"),
+        ids={"arn": dig(secret, "ARN")},
+        props=pick(secret, description="Description", last_changed="LastChangedDate"),
+        auto_created=bool(secret.get("OwningService")), uses={"kms_key_arn": dig(secret, "KmsKeyId")})
 
 
-_PROD_KEYS = ("environment", "Environment", "ENV", "env", "stage", "Stage", "tier")
+def _parameter(aws: Aws, param: dict) -> CloudResource:
+    name = param["Name"]
+    arn = dig(param, "ARN") or aws.arn("ssm", f"parameter/{name.lstrip('/')}")
+    return CloudResource(
+        "aws:ssm:Parameter", name, tags=aws.tags(arn), ids={"arn": arn},
+        props=pick(param, type="Type", tier="Tier", last_modified="LastModifiedDate",
+                   version="Version"))
 
 
-def _env_from_tags(tags: dict[str, str]) -> str:
-    for key in _PROD_KEYS:
-        if key in tags:
-            v = tags[key].strip().lower()
-            if v in ("prod", "production", "live"):
-                return "production"
-            if v in ("stag", "staging", "preprod", "uat"):
-                return "staging"
-            if v in ("dev", "develop", "development", "test", "sandbox"):
-                return "dev"
-            if v:
-                return v
-    return ""
+def _zone(aws: Aws, zone: dict) -> CloudResource:
+    zone_id = last_part(zone["Id"])
+    arn = f"arn:{aws.partition}:route53:::hostedzone/{zone_id}"
+    return CloudResource(
+        "aws:route53:HostedZone", _dns(zone["Name"]), key=zone_id, tags=aws.tags(arn, _GLOBAL_TAGS),
+        ids={"zone_id": zone_id, "arn": arn},
+        props={"private_zone": dig(zone, "Config.PrivateZone", False),
+               "record_count": dig(zone, "ResourceRecordSetCount", 0)})
 
 
-def _env_from_name(name: str) -> str:
-    n = name.lower()
-    for hint in ("prod", "production"):
-        if hint in n:
-            return "production"
-    for hint in ("staging", "preprod", "uat"):
-        if hint in n:
-            return "staging"
-    for hint in ("dev", "develop", "sandbox", "test"):
-        if hint in n:
-            return "dev"
-    return ""
+_GLOBAL_TAGS = "us-east-1"             # where the tagging API keeps CloudFront and Route 53
+_LINKABLE_RECORDS = ("A", "AAAA", "CNAME")
 
 
-def _tier_for_env(env: str) -> str:
-    if env == "production":
-        return RISK_RED
-    if env == "staging":
-        return RISK_ORANGE
-    return RISK_GREEN
+def _dns(name: str) -> str:
+    return name.replace("\\052", "*").rstrip(".").lower()
 
 
-def _insert_resource(
-    conn: sqlite3.Connection,
-    service: str,
-    name: str,
-    env: str,
-    props: dict[str, Any],
-    account: str,
-    region: str,
-    kind: str,
-) -> None:
-    """Insert one discovered cloud resource (plus its virtual File row)."""
-    file_path = _VIRTUAL_PATH_TEMPLATE.format(account=account, region=region, service=service)
-    # Ensure the virtual file row exists.
-    now = datetime.now(timezone.utc).isoformat()
-    upsert_file(conn, FileRow(
-        path=file_path, project_path="",  # cloud resources have no source repo
-        name=f"aws:{service}", extension="",
-        size_bytes=0, content_hash=f"aws:{account}:{region}:{service}",
-        modified_at=now,
-        risk_tier=_tier_for_env(env),
-    ))
-    tier = _tier_for_env(env)
-    props_with_provenance = dict(props)
-    props_with_provenance["discovered_from"] = "aws-cli"
-    props_with_provenance["account"] = account
-    props_with_provenance["region"] = region
-    uid = resource_uid(kind, name, region, file_path)
-    upsert_resource(conn, ResourceRow(
-        uid=uid, file_path=file_path, kind=kind,
-        name=name, namespace=region, environment=env, risk_tier=tier,
-        properties=props_with_provenance,
-        context_snippet=f"discovered in {account}/{region} via aws-cli",
-    ))
-    # Tech edge.
-    upsert_edge(conn, EdgeSpec(
-        src_kind="resource", src_id=uid,
-        dst_kind="technology", dst_id="aws",
-        rel_type="USES",
-    ))
+def _records(aws: Aws) -> Iterator[CloudResource]:
+    for zone in _list("route53 list-hosted-zones", "HostedZones", _zone)(aws):
+        env = environment_for(tag_map(zone.tags), zone.name)
+
+        def build(record: dict) -> CloudResource | None:
+            if record.get("Type") not in _LINKABLE_RECORDS:
+                return None
+            name, alias = _dns(record["Name"]), _dns(dig(record, "AliasTarget.DNSName"))
+            targets = [alias] if alias else _ids(record, "ResourceRecords", "Value")
+            return CloudResource(
+                f"aws:route53:RecordSet:{record['Type']}", name, fallback_env=env,
+                key="|".join((zone.key, name, record["Type"], dig(record, "SetIdentifier"))),
+                ids={"dns_name": name, "values": targets, "zone_id": zone.key},
+                props={"record_type": record["Type"], "ttl": dig(record, "TTL", 0),
+                       "alias": bool(alias)},
+                uses={"record_targets": targets})
+
+        with aws.guard():
+            check_argument(zone.key, "hosted zone", aws.cli)
+            answer = aws.call("route53", "list-resource-record-sets", "--hosted-zone-id", zone.key)
+            yield from aws.each(rows(answer, "ResourceRecordSets"), build)
+
+
+def _distribution(aws: Aws, dist: dict) -> CloudResource:
+    arn = dig(dist, "ARN")
+    return CloudResource(
+        "aws:cloudfront:Distribution", dig(dist, "DomainName") or dist["Id"],
+        tags=aws.tags(arn, _GLOBAL_TAGS),
+        ids={"id": dist["Id"], "arn": arn, "domain_name": dig(dist, "DomainName"),
+             "hostnames": [dig(dist, "DomainName"), *dig(dist, "Aliases.Items", [])]},
+        props=pick(dist, status="Status", enabled="Enabled", price_class="PriceClass"),
+        uses={"origins": _ids(dist, "Origins.Items", "DomainName")})
+
+
+def _rest_api(aws: Aws, api: dict) -> CloudResource:
+    return CloudResource(
+        "aws:apigateway:RestApi", dig(api, "name") or api["id"], key=api["id"], tags=api.get("tags"),
+        ids={"id": api["id"], "hostnames": [f"{api['id']}.execute-api.{aws.region}.amazonaws.com"]},
+        props=pick(api, endpoint_configuration="endpointConfiguration", created_date="createdDate"))
+
+
+def _http_api(aws: Aws, api: dict) -> CloudResource:
+    return CloudResource(
+        "aws:apigatewayv2:Api", dig(api, "Name") or api["ApiId"], key=api["ApiId"],
+        tags=api.get("Tags"), ids={"id": api["ApiId"], "api_endpoint": dig(api, "ApiEndpoint")},
+        props=pick(api, protocol_type="ProtocolType"))
+
+
+def _scaling_group(aws: Aws, group: dict) -> CloudResource:
+    template = (dig(group, "LaunchTemplate", None)
+                or dig(group, "MixedInstancesPolicy.LaunchTemplate.LaunchTemplateSpecification", {}))
+    return CloudResource(
+        "aws:autoscaling:Group", group["AutoScalingGroupName"], tags=group.get("Tags"),
+        ids={"arn": dig(group, "AutoScalingGroupARN")},
+        props=pick(group, desired="DesiredCapacity", min="MinSize", max="MaxSize",
+                   vpc_zone_identifier="VPCZoneIdentifier")
+        | {"launch_template": dig(template, "LaunchTemplateName")},
+        uses={"launch_template_id": dig(template, "LaunchTemplateId"),
+              "subnet_ids": [s for s in dig(group, "VPCZoneIdentifier").split(",") if s]})
+
+
+def _launch_template(aws: Aws, template: dict) -> CloudResource:
+    template_id = template["LaunchTemplateId"]
+    return CloudResource(
+        "aws:ec2:LaunchTemplate", dig(template, "LaunchTemplateName") or template_id,
+        ids={"id": template_id, "launch_template_id": template_id}, tags=template.get("Tags"),
+        props=pick(template, default_version="DefaultVersionNumber",
+                   latest_version="LatestVersionNumber"))
+
+
+def _volume(aws: Aws, volume: dict) -> CloudResource:
+    attached = _ids(volume, "Attachments", "InstanceId")
+    return CloudResource(
+        "aws:ec2:Volume", _name_tag(volume.get("Tags"), volume["VolumeId"]), key=volume["VolumeId"],
+        tags=volume.get("Tags"),
+        ids={"volume_id": volume["VolumeId"], "attached_instance": attached[0] if attached else ""},
+        props=pick(volume, size_gb="Size", volume_type="VolumeType", state="State",
+                   encrypted="Encrypted", availability_zone="AvailabilityZone"),
+        uses={"kms_key_arn": dig(volume, "KmsKeyId")})
+
+
+def _cache_cluster(aws: Aws, cluster: dict) -> CloudResource:
+    arn, group = dig(cluster, "ARN"), dig(cluster, "ReplicationGroupId")
+    nodes = [dig(n, "Endpoint.Address") for n in rows(cluster, "CacheNodes")]
+    return CloudResource(
+        "aws:elasticache:CacheCluster", cluster["CacheClusterId"], tags=aws.tags(arn),
+        ids={"arn": arn, "endpoint": dig(cluster, "ConfigurationEndpoint.Address")
+             or next(iter(nodes), ""), "hostnames": [n for n in nodes if n]},
+        props=pick(cluster, engine="Engine", engine_version="EngineVersion",
+                   node_type="CacheNodeType", num_nodes="NumCacheNodes", status="CacheClusterStatus"),
+        auto_created=bool(group),
+        uses={"security_group_ids": _ids(cluster, "SecurityGroups", "SecurityGroupId"),
+              "replication_group_arn": aws.arn("elasticache", f"replicationgroup:{group}")
+              if group else ""})
+
+
+def _replication_group(aws: Aws, group: dict) -> CloudResource:
+    # Only a group in cluster mode has a ConfigurationEndpoint.
+    hosts = [dig(n, f"{e}.Address") for n in rows(group, "NodeGroups")
+             for e in ("PrimaryEndpoint", "ReaderEndpoint")]
+    hosts = [h for h in (dig(group, "ConfigurationEndpoint.Address"), *hosts) if h]
+    return CloudResource(
+        "aws:elasticache:ReplicationGroup", group["ReplicationGroupId"],
+        tags=aws.tags(dig(group, "ARN")),
+        ids={"arn": dig(group, "ARN"), "endpoint": hosts[0] if hosts else "", "hostnames": hosts},
+        props=pick(group, description="Description", status="Status",
+                   cluster_enabled="ClusterEnabled"),
+        uses={"kms_key_arn": dig(group, "KmsKeyId")})
+
+
+def _log_group(aws: Aws, group: dict) -> CloudResource:
+    arn = dig(group, "arn").removesuffix(":*")
+    return CloudResource(
+        "aws:logs:LogGroup", group["logGroupName"], ids={"arn": arn}, tags=aws.tags(arn),
+        props=pick(group, retention_days="retentionInDays", stored_bytes="storedBytes"),
+        auto_created=group["logGroupName"].startswith("/aws/"),
+        uses={"kms_key_arn": dig(group, "kmsKeyId")})
+
+
+def _alarms(aws: Aws) -> Iterator[CloudResource]:
+    # Without --alarm-types only metric alarms come back.
+    answer = aws.call("cloudwatch", "describe-alarms", "--alarm-types", "MetricAlarm", "CompositeAlarm")
+
+    def build(alarm: dict) -> CloudResource:
+        return CloudResource(
+            "aws:cloudwatch:Alarm", alarm["AlarmName"], tags=aws.tags(dig(alarm, "AlarmArn")),
+            ids={"arn": dig(alarm, "AlarmArn")},
+            props=pick(alarm, state="StateValue", metric_name="MetricName", namespace="Namespace",
+                       threshold="Threshold", comparison="ComparisonOperator",
+                       actions_enabled="ActionsEnabled"))
+    yield from aws.each([*rows(answer, "MetricAlarms"), *rows(answer, "CompositeAlarms")], build)
+
+
+def _rules(aws: Aws) -> Iterator[CloudResource]:
+    buses = ["default"]
+    with aws.guard():
+        found = _ids(aws.call("events", "list-event-buses"), "EventBuses", "Name")
+        buses = found or buses
+
+    def build(rule: dict) -> CloudResource:
+        return CloudResource(
+            "aws:events:Rule", rule["Name"], key=dig(rule, "Arn"), tags=aws.tags(dig(rule, "Arn")),
+            ids={"arn": dig(rule, "Arn"), "event_bus": dig(rule, "EventBusName")},
+            props=pick(rule, state="State", schedule_expression="ScheduleExpression",
+                       event_pattern="EventPattern"),
+            auto_created=bool(rule.get("ManagedBy")), uses={"role_arn": dig(rule, "RoleArn")})
+
+    for bus in buses:
+        with aws.guard():
+            check_argument(bus, "event bus", aws.cli)
+            answer = aws.call("events", "list-rules", "--event-bus-name", bus)
+            yield from aws.each(rows(answer, "Rules"), build)
+
+
+def _state_machine(aws: Aws, machine: dict) -> CloudResource:
+    arn = dig(machine, "stateMachineArn")
+    return CloudResource("aws:states:StateMachine", machine["name"], ids={"arn": arn},
+                         tags=aws.tags(arn), props=pick(machine, type="type",
+                                                        creation_date="creationDate"))
+
+
+def _keys(aws: Aws) -> Iterator[CloudResource]:
+    keys = rows(aws.call("kms", "list-keys"), "Keys")
+    aliases: dict[str, list[str]] = {}
+    with aws.guard():
+        for alias in rows(aws.call("kms", "list-aliases"), "Aliases"):
+            aliases.setdefault(dig(alias, "TargetKeyId"), []).append(dig(alias, "AliasName"))
+
+    def build(key: dict) -> CloudResource:
+        key_id, arn = key["KeyId"], dig(key, "KeyArn")
+        names = sorted(aliases.get(key_id, []))
+        return CloudResource(
+            "aws:kms:Key", names[0].removeprefix("alias/") if names else key_id, key=key_id,
+            ids={"key_id": key_id, "arn": arn, "aliases": names}, tags=aws.tags(arn),
+            auto_created=any(n.startswith("alias/aws/") for n in names))
+    yield from aws.each(keys, build)
+
+
+def _certificate(aws: Aws, cert: dict) -> CloudResource:
+    arn = cert["CertificateArn"]
+    return CloudResource(
+        "aws:acm:Certificate", dig(cert, "DomainName") or arn, key=arn, tags=aws.tags(arn),
+        ids={"arn": arn, "domain_name": dig(cert, "DomainName")},
+        props=pick(cert, status="Status", type="Type", in_use="InUse"))
+
+
+# Without this, list-certificates silently leaves out EC and larger RSA keys.
+_ALL_KEY_TYPES = ("keyTypes=RSA_1024,RSA_2048,RSA_3072,RSA_4096,"
+                  "EC_prime256v1,EC_secp384r1,EC_secp521r1")
+
+
+def _user_pools(aws: Aws) -> Iterator[CloudResource]:
+    # The CLI insists on --max-results (60 at most), and then stops after one page.
+    for pools in _pages(aws, "cognito-idp list-user-pools --max-results 60", "UserPools",
+                        "--next-token", "NextToken"):
+        yield from aws.each(pools, lambda pool: _user_pool(aws, pool))
+
+
+def _user_pool(aws: Aws, pool: dict) -> CloudResource:
+    arn = aws.arn("cognito-idp", f"userpool/{pool['Id']}")
+    return CloudResource(
+        "aws:cognito:UserPool", dig(pool, "Name") or pool["Id"], key=pool["Id"], tags=aws.tags(arn),
+        ids={"id": pool["Id"], "arn": arn},
+        props=pick(pool, creation_date="CreationDate", last_modified_date="LastModifiedDate"))
+
+
+def _streams(aws: Aws) -> Iterator[CloudResource]:
+    def build(name: str) -> CloudResource:
+        arn = aws.arn("kinesis", f"stream/{name}")
+        return CloudResource("aws:kinesis:Stream", name, ids={"arn": arn}, tags=aws.tags(arn))
+    yield from aws.each(dig(aws.call("kinesis", "list-streams"), "StreamNames", []), build)
+
+
+def _domains(aws: Aws) -> Iterator[CloudResource]:
+    names = _ids(aws.call("opensearch", "list-domain-names"), "DomainNames", "DomainName")
+    for start in range(0, len(names), 5):            # describe-domains takes at most five
+        chunk = names[start:start + 5]
+        with aws.guard():
+            for name in chunk:
+                check_argument(name, "domain", aws.cli)
+            answer = aws.call("opensearch", "describe-domains", "--domain-names", *chunk)
+            details = {dig(d, "DomainName"): d for d in rows(answer, "DomainStatusList")}
+
+            def build(name: str) -> CloudResource:
+                d = details.get(name, {})
+                hosts = [dig(d, "Endpoint"), *dig(d, "Endpoints", {}).values()]
+                hosts = [h for h in hosts if h]
+                return CloudResource(
+                    "aws:opensearch:Domain", name, tags=aws.tags(dig(d, "ARN")),
+                    ids={"arn": dig(d, "ARN"), "endpoint": hosts[0] if hosts else ""},
+                    props=pick(d, engine_version="EngineVersion",
+                               instance_count="ClusterConfig.InstanceCount"),
+                    uses={"security_group_ids": dig(d, "VPCOptions.SecurityGroupIds", []),
+                          "subnet_ids": dig(d, "VPCOptions.SubnetIds", [])})
+            yield from aws.each(chunk, build)
+
+
+def _warehouse(aws: Aws, cluster: dict) -> CloudResource:
+    name = cluster["ClusterIdentifier"]
+    return CloudResource(
+        "aws:redshift:Cluster", name, tags=cluster.get("Tags"),
+        ids={"arn": aws.arn("redshift", f"cluster:{name}"), "vpc_id": dig(cluster, "VpcId"),
+             "endpoint": dig(cluster, "Endpoint.Address")},
+        props=pick(cluster, node_type="NodeType", status="ClusterStatus", num_nodes="NumberOfNodes",
+                   encrypted="Encrypted"),
+        uses={"security_group_ids": _ids(cluster, "VpcSecurityGroups", "VpcSecurityGroupId"),
+              "kms_key_arn": dig(cluster, "KmsKeyId")})
+
+
+def _web_acls(scope: str) -> Callable[[Aws], Iterator[CloudResource]]:
+    region = "us-east-1" if scope == "CLOUDFRONT" else None      # the only place it answers
+
+    def load(aws: Aws) -> Iterator[CloudResource]:
+        def build(acl: dict) -> CloudResource:
+            arn = dig(acl, "ARN")
+            return CloudResource("aws:wafv2:WebACL", acl["Name"], key=arn, tags=aws.tags(arn, region),
+                                 ids={"arn": arn, "id": dig(acl, "Id")}, props={"scope": scope})
+        for acls in _pages(aws, f"wafv2 list-web-acls --scope {scope} --limit 100", "WebACLs",
+                           "--next-marker", "NextMarker", region):
+            yield from aws.each(acls, build)
+    return load
+
+
+SERVICES: dict[str, tuple[Listing, ...]] = {
+    "rds": (
+        Listing(("aws:rds:DBCluster",),
+                _list("rds describe-db-clusters", "DBClusters", _db_cluster)),
+        Listing(("aws:rds:DBInstance",),
+                _list("rds describe-db-instances", "DBInstances", _db_instance))),
+    "ec2": (Listing(("aws:ec2:Instance",), _instances),),
+    "s3": (Listing(("aws:s3:Bucket",), _buckets, everywhere=True),),
+    "eks": (Listing(("aws:eks:Cluster",), _eks),),
+    "lambda": (Listing(("aws:lambda:Function",),
+                       _list("lambda list-functions", "Functions", _function)),),
+    "elb": (
+        Listing(("aws:elbv2:LoadBalancer",),
+                _list("elbv2 describe-load-balancers", "LoadBalancers", _load_balancer)),
+        Listing(("aws:elb:LoadBalancer",),
+                _list("elb describe-load-balancers", "LoadBalancerDescriptions",
+                      _classic_load_balancer))),
+    "ecs": (Listing(("aws:ecs:Cluster",), _ecs_clusters),
+            Listing(("aws:ecs:Service",), _ecs_services)),
+    "sqs": (Listing(("aws:sqs:Queue",), _queues),),
+    "sns": (Listing(("aws:sns:Topic",), _list("sns list-topics", "Topics", _topic)),),
+    "dynamodb": (Listing(("aws:dynamodb:Table",), _tables),),
+    "vpc": (Listing(("aws:ec2:VPC",), _list("ec2 describe-vpcs", "Vpcs", _vpc)),),
+    "subnet": (Listing(("aws:ec2:Subnet",), _list("ec2 describe-subnets", "Subnets", _subnet)),),
+    "sg": (Listing(("aws:ec2:SecurityGroup",),
+                   _list("ec2 describe-security-groups", "SecurityGroups", _security_group)),),
+    "iam": (Listing(("aws:iam:Role",), _roles, everywhere=True),),
+    "secrets": (
+        Listing(("aws:secretsmanager:Secret",),
+                _list("secretsmanager list-secrets", "SecretList", _secret)),
+        Listing(("aws:ssm:Parameter",),
+                _list("ssm describe-parameters", "Parameters", _parameter))),
+    "route53": (
+        Listing(("aws:route53:HostedZone",),
+                _list("route53 list-hosted-zones", "HostedZones", _zone), everywhere=True),
+        Listing(tuple(f"aws:route53:RecordSet:{t}" for t in _LINKABLE_RECORDS), _records,
+                everywhere=True)),
+    "cloudfront": (Listing(("aws:cloudfront:Distribution",),
+                           _list("cloudfront list-distributions", "DistributionList.Items",
+                                 _distribution), everywhere=True),),
+    "apigateway": (
+        Listing(("aws:apigateway:RestApi",), _list("apigateway get-rest-apis", "items", _rest_api)),
+        Listing(("aws:apigatewayv2:Api",), _list("apigatewayv2 get-apis", "Items", _http_api))),
+    "asg": (
+        Listing(("aws:autoscaling:Group",),
+                _list("autoscaling describe-auto-scaling-groups", "AutoScalingGroups",
+                      _scaling_group)),
+        Listing(("aws:ec2:LaunchTemplate",),
+                _list("ec2 describe-launch-templates", "LaunchTemplates", _launch_template))),
+    "ebs": (Listing(("aws:ec2:Volume",), _list("ec2 describe-volumes", "Volumes", _volume)),),
+    "elasticache": (
+        Listing(("aws:elasticache:CacheCluster",),
+                _list("elasticache describe-cache-clusters --show-cache-node-info", "CacheClusters",
+                      _cache_cluster)),
+        Listing(("aws:elasticache:ReplicationGroup",),
+                _list("elasticache describe-replication-groups", "ReplicationGroups",
+                      _replication_group))),
+    "logs": (Listing(("aws:logs:LogGroup",),
+                     _list("logs describe-log-groups", "logGroups", _log_group)),),
+    "alarms": (Listing(("aws:cloudwatch:Alarm",), _alarms),),
+    "events": (Listing(("aws:events:Rule",), _rules),),
+    "stepfunctions": (Listing(("aws:states:StateMachine",),
+                              _list("stepfunctions list-state-machines", "stateMachines",
+                                    _state_machine)),),
+    "kms": (Listing(("aws:kms:Key",), _keys),),
+    "acm": (Listing(("aws:acm:Certificate",),
+                    _list(f"acm list-certificates --includes {_ALL_KEY_TYPES}",
+                          "CertificateSummaryList", _certificate)),),
+    "cognito": (Listing(("aws:cognito:UserPool",), _user_pools),),
+    "kinesis": (Listing(("aws:kinesis:Stream",), _streams),),
+    "opensearch": (Listing(("aws:opensearch:Domain",), _domains),),
+    "redshift": (Listing(("aws:redshift:Cluster",),
+                         _list("redshift describe-clusters", "Clusters", _warehouse)),),
+    "waf": (Listing(("aws:wafv2:WebACL",), _web_acls("REGIONAL")),
+            Listing(("aws:wafv2:WebACL",), _web_acls("CLOUDFRONT"), everywhere=True)),
+}

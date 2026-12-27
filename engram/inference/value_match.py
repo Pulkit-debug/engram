@@ -1,80 +1,101 @@
-"""Value-match inference: auto-link env-var values to cloud resources.
+"""Value-match inference: link env-var values to the cloud resources they point at.
 
-The click-ops killer.
+A `.env` file says `DATABASE_URL=postgres://...@payments-prod.x.us-east-1.rds.amazonaws.com`,
+and `engram import-cloud` found an RDS instance with that endpoint. This pass adds
+a DEPENDS_ON edge from the file to the database, although no IaC links the two.
 
-When the crawler indexes a source file containing
-`DATABASE_URL=postgres://prod-db.cluster-x.us-east-1.rds.amazonaws.com:5432/foo`,
-AND `engram import-cloud --provider aws` has discovered an RDS instance
-whose `endpoint` property contains `prod-db.cluster-x.us-east-1.rds.amazonaws.com`,
-this module creates a DEPENDS_ON edge from the *file* (or its enclosing
-project's service) to the cloud Resource — *without any IaC linking them*.
+Matching is exact, never by substring: `prod-db` is not `prod-db-replica`. What
+varies is how a resource can be written down, so both sides are reduced to keys:
 
-This is what makes Engram work for the median company that has zero
-discipline about Terraform but does have env vars that point at real AWS
-resources.
+  * hosts, whatever surrounds them: scheme, credentials, port, path, JDBC prefix,
+    connection string, list. Case and a trailing dot do not matter.
+  * ids: ARNs, ARM ids, GCP paths, `vpc-...`, also when more follows, as in
+    `<function arn>:live` or `projects/p/secrets/s/versions/latest`.
+  * buckets, in every URL style.
+  * a bare name, only if the variable says what it names: UPLOADS_BUCKET, ORDERS_TABLE.
 
-Match strategy (deterministic, no LLM):
+A host that is a DNS record also links to whatever the record points at.
 
-  1. Walk every Entity where entity_type in {'env_var', 'env_ref',
-     'env_def', 'secret_ref', 'config_value'} and the value is non-empty.
-  2. For each, try to extract a *candidate hostname/ARN/bucket* by URL
-     parsing and ARN regex.
-  3. Index every Resource's matchable fields:
-       endpoint, dns_name, arn, url, bucket_name, address, host
-     into a lookup table keyed by canonical form.
-  4. For each entity candidate, check if any Resource's matchable value
-     is a strict substring of the candidate (or vice versa, depending on
-     shape).
-  5. Score by match-length / candidate-length. Threshold at 0.6 to avoid
-     spurious hits like "redis" matching "redis-cluster-1.example.com".
-  6. Emit edge: src=(file, file_path) → dst=(resource, uid),
-     rel_type=DEPENDS_ON, properties={inferred_from: 'value_match',
-     match_score: ..., match_field: 'endpoint'}.
-
-The edge is idempotent: re-running upserts (no duplicates).
+The edges are rebuilt on every run, so one disappears when the value changes.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import json
-import logging
 import re
 import sqlite3
-from dataclasses import dataclass
-from typing import Any
-from urllib.parse import urlparse
+from collections import Counter
+from contextlib import nullcontext
+from dataclasses import dataclass, field
+from typing import Any, Iterator
 
+from engram.db import transaction
 from engram.graph import EdgeSpec, upsert_edge
 
-logger = logging.getLogger(__name__)
-
-
-# Entity types whose `value` field might contain a hostname/ARN/bucket reference.
 _VALUE_BEARING_ENTITY_TYPES = (
-    "env_var", "env_def", "env_ref", "secret_ref",
-    "config_value", "variable",
+    "env_var", "env_def", "env_ref", "secret_ref", "config_value", "variable", "make_var",
+    "build_arg",
 )
 
-# Resource property keys we'll scan for matchable strings.
-_MATCHABLE_PROPERTY_KEYS = (
-    "endpoint", "dns_name", "arn", "url", "bucket_name", "address",
-    "host", "queue_url", "topic_arn", "function_arn", "domain",
+_HOST_KEYS = (
+    "endpoint", "reader_endpoint", "dns_name", "address", "host", "hostnames", "api_endpoint",
+    "url", "queue_url", "fqdn", "default_host_name", "fully_qualified_domain_name", "vault_uri",
+    "private_ip", "public_ip", "internal_ip",
 )
+_ID_KEYS = (
+    "arn", "topic_arn", "function_arn", "native_id", "id", "path", "paths", "self_link",
+    "connection_name", "email", "dataset_id", "aliases", "instance_profile_arns",
+)
+# Other resources carry these too, as references. Only the owner is the thing itself.
+_OWN_ID = {
+    "aws:ec2:VPC": "vpc_id", "aws:ec2:Subnet": "subnet_id", "aws:ec2:SecurityGroup": "group_id",
+    "aws:ec2:Instance": "instance_id", "aws:ec2:Volume": "volume_id", "aws:kms:Key": "key_id",
+    "aws:ec2:LaunchTemplate": "launch_template_id", "aws:route53:HostedZone": "zone_id",
+}
+_BUCKET_KINDS = {"aws:s3:Bucket": "s3", "gcp:storage:Bucket": "gs"}
 
-# Minimum match score (match_len / candidate_len) to accept.
+# A bare name counts only if the last words of the variable say what kind of thing it is.
+_NAME_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (r"bucket", ("aws:s3:Bucket", "gcp:storage:Bucket")),
+    (r"table", ("aws:dynamodb:Table",)),
+    (r"queue", ("aws:sqs:Queue",)),
+    (r"topic", ("aws:sns:Topic", "gcp:pubsub:Topic")),
+    (r"subscription", ("gcp:pubsub:Subscription",)),
+    (r"stream", ("aws:kinesis:Stream",)),
+    (r"(function|lambda)", ("aws:lambda:Function", "gcp:cloudfunctions:Function",
+                            "azure:web:FunctionApp")),
+    (r"(secret|secret_?id)", ("aws:secretsmanager:Secret", "gcp:secretmanager:Secret")),
+    (r"(parameter|param|ssm_path)", ("aws:ssm:Parameter",)),
+    # Not DB_NAME: that is the database inside the server.
+    (r"((db|rds|database)_?(instance|cluster)(_?(identifier|id))?|(db|rds)_?identifier)",
+     ("aws:rds:DBInstance", "aws:rds:DBCluster", "gcp:sqladmin:Instance")),
+    (r"cluster", ("aws:eks:Cluster", "aws:ecs:Cluster", "gcp:container:Cluster",
+                  "azure:containerservice:ManagedCluster", "aws:redshift:Cluster")),
+    (r"dataset", ("gcp:bigquery:Dataset",)),
+    (r"log_?group", ("aws:logs:LogGroup",)),
+    (r"state_?machine", ("aws:states:StateMachine",)),
+    (r"storage_?account", ("azure:storage:Account",)),
+    (r"key_?vault", ("azure:keyvault:Vault",)),
+)
+_NAME_HINT_RES = tuple((re.compile(rf"(?:^|_){words}(_name)?$"), kinds) for words, kinds in _NAME_HINTS)
+
+_NAME_SCORE = 0.8
 _DEFAULT_MIN_SCORE = 0.6
+_MIN_VALUE_LEN = 6
+_MAX_HITS = 5                          # more than this and the value says nothing
 
-# Minimum hostname length (don't match "ip" or "db" alone).
-_MIN_TOKEN_LEN = 6
-
-# An ARN looks like: arn:aws:rds:us-east-1:123456789012:db:prod-db
-_ARN_RE = re.compile(r"\b(arn:[a-z0-9\-]+:[a-z0-9\-]+:[a-z0-9\-]*:[0-9]*:[A-Za-z0-9\-_/.:]+)\b")
-
-# A FQDN-ish hostname inside a string.
-_HOSTNAME_RE = re.compile(
-    r"\b([a-z0-9][a-z0-9\-]*(?:\.[a-z0-9][a-z0-9\-]*){2,})\b",
-    re.IGNORECASE,
-)
+_HOST_RE = re.compile(r"(?:\*\.)?(?:[a-z0-9_](?:[\w-]*[a-z0-9_])?\.)+[a-z](?:[a-z0-9-]*[a-z0-9])?\.?"
+                      r"(?![\w-])", re.IGNORECASE)
+_URLISH_RE = re.compile(rf"({_HOST_RE.pattern})(?::\d+)?(/[^\s\"'<>,;?#]*)?", re.IGNORECASE)
+# root@db.x1y2.us-east-1.rds.amazonaws.com is a login, help@www.acme.io is a mailbox.
+_EMAIL_RE = re.compile(r"(mailto:)?[\w.+-]+@[a-z0-9-]+(\.[a-z0-9-]+)?\.[a-z]{2,}", re.IGNORECASE)
+_IP_RE = re.compile(r"(?<![\w.])(\d{1,3}(?:\.\d{1,3}){3})(?![\w.]|/\d{1,2}(?!\d))")
+_TOKEN_RE = re.compile(r"[^\s,;|\"'`<>()\[\]{}]+")
+_BUCKET_URL_RE = re.compile(r"\b(s3|s3a|s3n|gs|gcs)://([a-z0-9][\w.-]{1,221}[a-z0-9])", re.IGNORECASE)
+_S3_HOST_RE = re.compile(r"^(?:(?P<bucket>.+)\.)?s3(?:[.-][a-z0-9.-]+)?\.amazonaws\.com(?:\.cn)?$")
+_GCS_HOST_RE = re.compile(r"^(?:(?P<bucket>.+)\.)?storage\.(?:googleapis|cloud\.google)\.com$")
+_ACCOUNT_RE = re.compile(r"(?i)\bAccountName=([a-z0-9]{3,24})\b")
 
 
 @dataclass
@@ -83,12 +104,187 @@ class ValueMatchStats:
     resources_indexed: int = 0
     candidates_extracted: int = 0
     edges_inferred: int = 0
+    edges_new: int = 0
+    edges_removed: int = 0
     skipped_too_short: int = 0
     skipped_low_score: int = 0
+    skipped_ambiguous: int = 0
+
+
+@dataclass(frozen=True)
+class Hit:
+    uid: str
+    field: str                         # the resource property that matched
+    value: str                         # what matched
+    score: float = 1.0
+    via_record: str = ""               # the DNS name that led here
 
 
 # ---------------------------------------------------------------------------
-# Public entrypoint
+# The index.
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ResourceIndex:
+    """Everything a discovered resource can be called -> the resource."""
+
+    size: int = 0
+    _keys: dict[tuple[str, str], list[tuple[str, str]]] = field(default_factory=dict)
+    _targets: dict[str, list[str]] = field(default_factory=dict)      # DNS record uid -> targets
+
+    @classmethod
+    def build(cls, conn: sqlite3.Connection) -> "ResourceIndex":
+        index = cls()
+        for row in conn.execute("SELECT uid, kind, name, properties FROM resource "
+                                "WHERE properties LIKE '%\"discovered_from\"%'"):
+            try:
+                props = json.loads(row["properties"])
+            except (ValueError, TypeError):
+                continue
+            if isinstance(props, dict):
+                index._add(row["uid"], row["kind"], row["name"], props)
+                index.size += 1
+        return index
+
+    def _add(self, uid: str, kind: str, name: str, props: dict[str, Any]) -> None:
+        for key in _HOST_KEYS:
+            for value in _strings(props.get(key)):
+                for host, path in _addresses(value):
+                    # sqs.us-east-1.amazonaws.com/1/orders: the host alone is everybody's.
+                    self._put("address", host + path, uid, key)
+        for key in (*_ID_KEYS, _OWN_ID.get(kind, "")):
+            for value in _strings(props.get(key)):
+                self._put("id", _id_key(value), uid, key)
+        if kind == "aws:secretsmanager:Secret":
+            # AWS also takes a secret's ARN without the six random characters at its end.
+            self._put("id", re.sub(r"-\w{6}$", "", str(props.get("arn", ""))), uid, "arn")
+        if kind in _BUCKET_KINDS:
+            self._put(_BUCKET_KINDS[kind], name, uid, "bucket_name")
+        self._put(kind, name, uid, "name")
+        if kind.startswith("aws:route53:RecordSet:"):
+            self._targets[uid] = _strings(props.get("values"))
+
+    def _put(self, space: str, key: str, uid: str, prop: str) -> None:
+        hits = self._keys.setdefault((space, key), [])
+        if key and all(uid != u for u, _ in hits):
+            hits.append((uid, prop))
+
+    def _get(self, space: str, key: str, score: float = 1.0) -> list[Hit]:
+        return [Hit(uid, prop, key, score) for uid, prop in self._keys.get((space, key), ())]
+
+    # -- Lookups ---------------------------------------------------------
+
+    def match(self, value: str, name: str = "") -> list[Hit]:
+        """The resources a value points at. `name` is the variable that holds it."""
+        found: dict[str, Hit] = {}
+        for hits in self._matches(value, name):
+            for hit in self._follow(hits):
+                found.setdefault(hit.uid, hit)
+        return list(found.values())
+
+    def by_id(self, value: str) -> list[Hit]:
+        """Exact id, then the same id without what may follow it."""
+        key = _id_key(value)
+        while True:
+            if hits := self._get("id", key):
+                return hits
+            cut = max(key.rfind("/"), key.rfind(":"))
+            # The part of an ARN before the resource itself names no resource.
+            if cut <= 0 or (key.startswith("arn:") and key.count(":", 0, cut) < 5):
+                return []
+            key = key[:cut]
+
+    def _matches(self, value: str, name: str) -> Iterator[list[Hit]]:
+        for token in _TOKEN_RE.findall(value):
+            yield self._by_token(token)
+        for scheme, bucket in _BUCKET_URL_RE.findall(value):
+            yield self._get("gs" if scheme.lower().startswith("g") else "s3", bucket)
+        for account in _ACCOUNT_RE.findall(value):
+            yield self._get("azure:storage:Account", account)
+        for host, path in _addresses(_TOKEN_RE.sub(
+                lambda m: " " if _EMAIL_RE.fullmatch(m[0]) else m[0], value)):
+            yield self._by_address(host, path)
+        yield self._by_name(value.strip().strip("\"'"), name)
+
+    def _by_token(self, token: str) -> list[Hit]:
+        for text in (token, token.rpartition("=")[2]):       # KEY=<id> inside a longer string
+            text = text.removeprefix("/cloudsql/")
+            if (text.startswith(("arn:", "projects/", "alias/")) or "/subscriptions/" in text[:16]
+                    or not re.search(r"[/@]", text)):
+                if hits := self.by_id(text):
+                    return hits
+        if "/" in token:                                     # .../us-east-1_Ab1Cd2Ef3/.well-known
+            for part in token.split("/"):
+                if len(part) >= 8 and re.search(r"\d", part) and (hits := self._get("id", part)):
+                    return hits
+        return self._get("id", token) if "@" in token else []    # a service account
+
+    def _by_address(self, host: str, path: str) -> list[Hit]:
+        address = host + path.rstrip("/")
+        while address:
+            if hits := self._get("address", address):
+                return hits
+            address = address.rpartition("/")[0]
+        for pattern, space in ((_S3_HOST_RE, "s3"), (_GCS_HOST_RE, "gs")):
+            if m := pattern.match(host):
+                bucket = m["bucket"] or path.strip("/").split("/", 1)[0]
+                return self._get(space, bucket)
+        labels = host.split(".")
+        for i in range(1, len(labels) - 1):                  # a wildcard record covers any depth
+            if hits := self._get("address", ".".join(["*", *labels[i:]])):
+                return hits
+        return []
+
+    def _by_name(self, value: str, name: str) -> list[Hit]:
+        if len(value) < 3 or re.search(r"\s", value):
+            return []
+        variable = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name).lower().replace("-", "_")
+        for pattern, kinds in _NAME_HINT_RES:
+            if pattern.search(variable):
+                return [hit for kind in kinds for hit in self._get(kind, value, _NAME_SCORE)]
+        return []
+
+    def _follow(self, hits: list[Hit]) -> Iterator[Hit]:
+        """The hits, and for a DNS record also what it resolves to."""
+        seen: set[str] = set()
+        queue = list(hits)
+        while queue:
+            hit = queue.pop(0)
+            if hit.uid in seen:
+                continue
+            seen.add(hit.uid)
+            yield hit
+            for target in self._targets.get(hit.uid, ()):
+                for host, path in _addresses(target):
+                    queue += [Hit(h.uid, h.field, h.value, h.score, hit.via_record or hit.value)
+                              for h in self._by_address(host, path)]
+
+
+def _strings(value: Any) -> list[str]:
+    return [v for v in (value if isinstance(value, list) else [value]) if isinstance(v, str) and v]
+
+
+def _id_key(value: str) -> str:
+    # ARM ids are case-insensitive, and Azure's own tools disagree on the case.
+    return value.lower() if value.lower().startswith("/subscriptions/") else value.rstrip("/")
+
+
+def _addresses(value: str) -> Iterator[tuple[str, str]]:
+    """(host, path) of everything in `value` that reads like a host or an IP address."""
+    for m in _URLISH_RE.finditer(value):
+        host = m[1].lower().rstrip(".").removeprefix("dualstack.")
+        yield host, (m[2] or "").rstrip("/")
+    for m in _IP_RE.finditer(value):
+        try:
+            ip = ipaddress.ip_address(m[1])
+        except ValueError:
+            continue
+        if not (ip.is_loopback or ip.is_unspecified or ip.is_link_local or ip.is_multicast):
+            yield m[1], ""
+
+
+# ---------------------------------------------------------------------------
+# The pass.
 # ---------------------------------------------------------------------------
 
 def infer_value_matches(
@@ -96,223 +292,81 @@ def infer_value_matches(
     *,
     min_score: float = _DEFAULT_MIN_SCORE,
 ) -> ValueMatchStats:
-    """Walk the graph and emit inferred DEPENDS_ON edges. Idempotent.
-
-    Returns the stats. The connection's autocommit is fine; each upsert
-    is its own statement.
-    """
+    """Rebuild the inferred DEPENDS_ON edges. An exact host or id scores 1.0, a bare
+    name in a variable that names its kind 0.8; `min_score` drops what is below it."""
     stats = ValueMatchStats()
+    index = ResourceIndex.build(conn)
+    stats.resources_indexed = index.size
 
-    # Step 1: build the resource lookup index.
-    # We index every (canonical_match_value, resource_uid, field_name) tuple
-    # so we can do an O(1) check per candidate.
-    lookup: dict[str, list[tuple[str, str]]] = {}
-    rows = conn.execute(
-        "SELECT uid, properties FROM resource WHERE properties != '' AND properties != '{}'"
-    ).fetchall()
-    for r in rows:
-        try:
-            props = json.loads(r["properties"]) if isinstance(r["properties"], str) else r["properties"]
-        except (json.JSONDecodeError, TypeError):
-            continue
-        if not isinstance(props, dict):
-            continue
-        for key in _MATCHABLE_PROPERTY_KEYS:
-            v = props.get(key, "")
-            if not v or not isinstance(v, str):
-                continue
-            canonical = _canonicalize(v)
-            if not canonical or len(canonical) < _MIN_TOKEN_LEN:
-                continue
-            lookup.setdefault(canonical, []).append((r["uid"], key))
-            stats.resources_indexed += 1
-
-    if not lookup:
-        return stats
-
-    # Step 2: walk value-bearing entities.
-    placeholders = ",".join("?" * len(_VALUE_BEARING_ENTITY_TYPES))
-    ent_rows = conn.execute(
-        f"""
-        SELECT e.uid, e.name, e.entity_type, e.value, e.file_path
-        FROM entity e
-        WHERE e.entity_type IN ({placeholders})
-          AND e.value != ''
-        """,
-        _VALUE_BEARING_ENTITY_TYPES,
-    ).fetchall()
-
-    for ent in ent_rows:
+    wanted: dict[tuple[str, str], dict[str, Any]] = {}
+    marks = ",".join("?" * len(_VALUE_BEARING_ENTITY_TYPES))
+    for entity in conn.execute(
+            f"SELECT name, entity_type, value, file_path FROM entity WHERE entity_type IN ({marks}) "
+            "AND value != '' ORDER BY file_path, name", _VALUE_BEARING_ENTITY_TYPES).fetchall():
         stats.entities_scanned += 1
-        value = ent["value"]
-        if not value or len(value) < _MIN_TOKEN_LEN:
-            stats.skipped_too_short += 1
+        value = entity["value"]
+        hits = index.match(value, entity["name"]) if index.size else []
+        if not hits:
+            stats.skipped_too_short += len(value) < _MIN_VALUE_LEN
             continue
+        stats.candidates_extracted += len({h.value for h in hits})
+        good = [h for h in hits if h.score >= min_score]
+        stats.skipped_low_score += len(hits) - len(good)
+        same = Counter(h.value for h in good if not h.via_record)
+        if any(n > _MAX_HITS for n in same.values()):
+            stats.skipped_ambiguous += 1
+            good = [h for h in good if same[h.value] <= _MAX_HITS]
+        for hit in good:
+            properties = wanted.setdefault((entity["file_path"], hit.uid), {
+                "inferred_from": "value_match",
+                "via_entity": entity["name"],
+                "via_entity_type": entity["entity_type"],
+                "match_field": hit.field,
+                "match_score": hit.score,
+                "match_value": hit.value,
+            })
+            if properties["via_entity"] != entity["name"]:
+                also = properties.setdefault("also_via", [])
+                if entity["name"] not in also:
+                    also.append(entity["name"])
+            if hit.via_record:
+                properties["via_dns_record"] = hit.via_record
+            if same[hit.value] > 1:
+                properties["ambiguous"] = True
 
-        # Extract candidate hostnames + ARNs from the value.
-        candidates = _extract_candidates(value)
-        if not candidates:
-            continue
-        stats.candidates_extracted += len(candidates)
-
-        # For each candidate, check the lookup index.
-        for cand in candidates:
-            cand_canonical = _canonicalize(cand)
-            if not cand_canonical:
-                continue
-
-            # Exact-match path first (most common case for endpoints / ARNs).
-            if cand_canonical in lookup:
-                for resource_uid, field_name in lookup[cand_canonical]:
-                    _emit_edge(
-                        conn, ent, resource_uid,
-                        field_name=field_name,
-                        match_score=1.0,
-                        match_value=cand_canonical,
-                    )
-                    stats.edges_inferred += 1
-                continue
-
-            # Substring-match path: a resource's matchable value is a substring
-            # of the candidate (or vice versa).
-            best_uid: str | None = None
-            best_field: str = ""
-            best_score: float = 0.0
-            for indexed_value, hits in lookup.items():
-                score = _substring_score(cand_canonical, indexed_value)
-                if score > best_score:
-                    best_score = score
-                    best_uid, best_field = hits[0]
-
-            if best_score >= min_score and best_uid:
-                _emit_edge(
-                    conn, ent, best_uid,
-                    field_name=best_field,
-                    match_score=round(best_score, 3),
-                    match_value=cand_canonical,
-                )
-                stats.edges_inferred += 1
-            elif best_score > 0:
-                stats.skipped_low_score += 1
-
+    stats.edges_new, stats.edges_removed = replace_inferred_edges(
+        conn, "value_match", "DEPENDS_ON",
+        {("file", path, uid): properties for (path, uid), properties in wanted.items()})
+    stats.edges_inferred = len(wanted)
     return stats
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-def _canonicalize(s: str) -> str:
-    """Lower-case, strip leading/trailing punctuation, drop port."""
-    s = s.strip().lower()
-    # Drop scheme.
-    if "://" in s:
-        s = s.split("://", 1)[1]
-    # Drop user-info.
-    if "@" in s and "/" not in s.split("@")[0]:
-        s = s.split("@", 1)[1]
-    # Drop port.
-    if ":" in s and not s.startswith("arn:"):
-        host, _, rest = s.partition(":")
-        # If `rest` is all digits, it's a port — drop it.
-        if rest.split("/")[0].isdigit():
-            s = host + ("/" + rest.split("/", 1)[1] if "/" in rest else "")
-    # Drop path / query.
-    s = s.split("/", 1)[0] if "://" not in s and not s.startswith("arn:") else s
-    return s.strip("\"'.-_")
-
-
-def _extract_candidates(value: str) -> list[str]:
-    """Pull plausible hostname/ARN/URL candidates out of an env-var value."""
-    out: list[str] = []
-
-    # ARNs first (more specific).
-    for m in _ARN_RE.findall(value):
-        out.append(m)
-
-    # URL-shaped values.
-    if "://" in value:
-        try:
-            parsed = urlparse(value)
-            if parsed.hostname:
-                out.append(parsed.hostname)
-        except ValueError:
-            pass
-
-    # Comma-/semicolon-separated values (REDIS_NODES=host1.x,host2.x).
-    for token in re.split(r"[,;\s]+", value):
-        token = token.strip()
-        if not token:
-            continue
-        if "://" in token:
-            try:
-                parsed = urlparse(token)
-                if parsed.hostname:
-                    out.append(parsed.hostname)
-                    continue
-            except ValueError:
-                pass
-        # Bare hostname.
-        if _HOSTNAME_RE.fullmatch(token):
-            out.append(token)
-        else:
-            # Look inside the token for an FQDN.
-            m = _HOSTNAME_RE.search(token)
-            if m:
-                out.append(m.group(1))
-
-    # Also scan the whole value for embedded FQDNs we missed.
-    for m in _HOSTNAME_RE.findall(value):
-        if m not in out:
-            out.append(m)
-
-    # Dedupe preserving order.
-    seen: set[str] = set()
-    deduped: list[str] = []
-    for c in out:
-        if c.lower() not in seen:
-            seen.add(c.lower())
-            deduped.append(c)
-    return deduped
-
-
-def _substring_score(candidate: str, indexed: str) -> float:
-    """Return a 0..1 score for how strongly the candidate matches the indexed
-    value. Score = matched length / max(candidate length, indexed length).
-    """
-    if not candidate or not indexed:
-        return 0.0
-    if candidate == indexed:
-        return 1.0
-    if candidate in indexed:
-        return len(candidate) / len(indexed)
-    if indexed in candidate:
-        return len(indexed) / len(candidate)
-    return 0.0
-
-
-def _emit_edge(
+def replace_inferred_edges(
     conn: sqlite3.Connection,
-    entity_row: Any,
-    resource_uid: str,
-    *,
-    field_name: str,
-    match_score: float,
-    match_value: str,
-) -> None:
-    """Insert a DEPENDS_ON edge from the entity's file to the cloud resource."""
-    upsert_edge(conn, EdgeSpec(
-        src_kind="file",
-        src_id=entity_row["file_path"],
-        dst_kind="resource",
-        dst_id=resource_uid,
-        rel_type="DEPENDS_ON",
-        properties={
-            "inferred_from": "value_match",
-            "via_entity": entity_row["name"],
-            "via_entity_type": entity_row["entity_type"],
-            "match_field": field_name,
-            "match_score": match_score,
-            "match_value": match_value,
-        },
-    ))
+    source: str,
+    rel_type: str,
+    wanted: dict[tuple[str, str, str], dict[str, Any]],
+) -> tuple[int, int]:
+    """Make the edges marked `inferred_from: source` exactly `wanted`, which maps
+    (src_kind, src_id, resource uid) to edge properties. Edges declared in source files
+    stay as they are. Writes nothing if nothing changed. Returns (added, removed)."""
+    existing: dict[tuple[str, str, str], tuple[int, str]] = {}
+    declared: set[tuple[str, str, str]] = set()
+    for row in conn.execute("SELECT id, src_kind, src_id, dst_id, properties FROM edge "
+                            "WHERE dst_kind = 'resource' AND rel_type = ?", (rel_type,)):
+        key = (row["src_kind"], row["src_id"], row["dst_id"])
+        if f'"inferred_from": "{source}"' in row["properties"]:
+            existing[key] = (row["id"], row["properties"])
+        else:
+            declared.add(key)
+    stale = [row_id for key, (row_id, _) in existing.items() if key not in wanted]
+    changed = {key: props for key, props in wanted.items() if key not in declared
+               and existing.get(key, (0, ""))[1] != json.dumps(props)}
+    if stale or changed:
+        # The crawler may already hold a transaction.
+        with nullcontext() if conn.in_transaction else transaction(conn):
+            conn.executemany("DELETE FROM edge WHERE id = ?", [(i,) for i in stale])
+            for (src_kind, src_id, uid), props in changed.items():
+                upsert_edge(conn, EdgeSpec(src_kind=src_kind, src_id=src_id, dst_kind="resource",
+                                           dst_id=uid, rel_type=rel_type, properties=props))
+    return sum(key not in existing for key in changed), len(stale)

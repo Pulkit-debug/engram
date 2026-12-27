@@ -1,21 +1,22 @@
 """Hook entrypoint — called by Claude Code's PreToolUse mechanism.
 
-Reads a JSON payload from stdin, classifies any Bash command in it, calls
-blast_radius.assess(), and exits with the harness-honored code:
+Reads the tool call from stdin, finds the infrastructure commands in it, asks
+blast_radius about them, and answers in the form Claude Code acts on:
 
-  0  = green / proceed
-  1  = orange / confirm (Claude Code surfaces this to the user)
-  2  = red / block (Claude Code refuses the tool call)
+  allow   exit 0, no output. Claude Code's normal permission rules still apply.
+  ask     exit 0, JSON on stdout with permissionDecision "ask": the user is
+          prompted, with the reasons.
+  deny    exit 2, reasons on stderr: the call is refused and Claude sees why.
 
-Stderr is the explainer that Claude Code shows to the user. Stdout is
-empty by convention.
+Any other exit code is a "non-blocking error" to Claude Code: it runs the
+command anyway. So this program must never answer with one.
 
-Failure mode: anything we cannot parse or query → exit 0 (allow). We do
-not turn Engram into a single point of failure for every Bash call.
-The user can opt into stricter behavior with ENGRAM_HOOK_STRICT=1.
+If Engram itself fails, a destructive command is turned into a question and
+everything else is allowed; it is not a single point of failure for every Bash
+call. ENGRAM_HOOK_STRICT=1 denies instead.
 
-Override: ENGRAM_HOOK_ALLOW=red lets the user force red operations
-through. We log the override to the memory table for audit.
+Override: ENGRAM_HOOK_ALLOW=red (or orange) in the environment Claude Code was
+started from. The agent cannot set it from inside a command. Each use is logged.
 """
 
 from __future__ import annotations
@@ -25,153 +26,155 @@ import os
 import sys
 from typing import Any
 
-from engram.hook.classifier import classify
-
-
 EXIT_ALLOW = 0
-EXIT_CONFIRM = 1
 EXIT_BLOCK = 2
 
 
 def run() -> int:
-    """Read stdin, classify, call assess, return the exit code."""
-    raw = sys.stdin.read()
-    if not raw.strip():
-        # No input → nothing to assess → allow.
-        return EXIT_ALLOW
-
+    """Read stdin, classify, assess, answer. Returns the exit code."""
     try:
+        raw = sys.stdin.read()
+        if not raw.strip():
+            return EXIT_ALLOW
         payload = json.loads(raw)
-    except json.JSONDecodeError:
-        _log_failure(f"hook: invalid JSON on stdin: {raw[:200]!r}")
-        return _failure_exit()
+    except (ValueError, UnicodeError) as exc:
+        return _failed(f"could not read the hook input: {exc}", destructive=False)
 
     command = _extract_command(payload)
     if not command:
-        # Not a Bash tool call, or no command in the payload — allow.
         return EXIT_ALLOW
 
-    intent = classify(command)
-    if not intent.is_infra_command:
+    from engram.hook.classifier import classify_all
+
+    cwd = str(payload.get("cwd") or "")
+    try:
+        classes = {i.op_class for i in classify_all(command, cwd)}
+    except Exception as exc:
+        return _failed(f"could not read the command: {exc}", destructive=False)
+    # The usual case, answered before the database is even opened.
+    if not classes - {"read"}:
         return EXIT_ALLOW
 
-    # Now run blast_radius.
     try:
-        from engram.config import load_config
-        from engram.db import open_db
-        from engram.safety.blast_radius import assess
+        result, note = _assess(command, cwd)
     except Exception as exc:
-        _log_failure(f"hook: import error: {exc}")
-        return _failure_exit()
+        return _failed(f"could not check this command: {exc}",
+                       destructive="destructive" in classes)
+    if result is None or result.action == "proceed":
+        return EXIT_ALLOW
 
-    try:
-        cfg = load_config()
-        if not cfg.db_path.exists():
-            # No DB → no graph → can't reason about blast radius. Allow but
-            # warn so the user knows Engram isn't actually guarding them.
-            print(
-                "engram: DB not initialised (run `engram init` to enable "
-                "blast-radius checks). Allowing this call.",
-                file=sys.stderr,
-            )
-            return EXIT_ALLOW
-        conn = open_db(cfg)
-        result = assess(conn, intent.operation, intent.target or "")
-    except Exception as exc:
-        _log_failure(f"hook: assess failed: {exc}")
-        return _failure_exit()
-
-    # Render the explainer to stderr.
-    _render(intent, result)
-
-    # Map tier → exit code, honoring the override env var.
     override = os.environ.get("ENGRAM_HOOK_ALLOW", "").lower().strip()
+    if override in ("red", "all") or (override == "orange" and result.action == "confirm"
+                                      and result.risk_tier != "red"):
+        _audit_override(result)
+        return EXIT_ALLOW
+
+    text = _explain(result, note)
     if result.action == "block":
-        if override in ("red", "all"):
-            _audit_override(intent, result)
-            return EXIT_ALLOW
+        _say(text)
         return EXIT_BLOCK
-    if result.action == "confirm":
-        if override in ("orange", "red", "all"):
-            return EXIT_ALLOW
-        return EXIT_CONFIRM
+    return _ask(text)
+
+
+def _assess(command: str, cwd: str):
+    from engram.config import load_config
+    from engram.safety.blast_radius import assess_command
+
+    cfg = load_config()
+    if not cfg.db_path.exists():
+        return (assess_command(None, command, cwd=cwd),
+                "Engram has no index yet, so this is judged by names and paths only. "
+                "Run `engram init --path <your repos>` for real dependency checks.")
+    from engram.db import open_db
+
+    conn = open_db(cfg)
+    try:
+        return assess_command(conn, command, cwd=cwd), ""
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Answers
+# ---------------------------------------------------------------------------
+
+def _say(text: str) -> None:
+    # Windows consoles may not be UTF-8; a crash here would let the command run.
+    try:
+        print(text, file=sys.stderr)
+    except UnicodeEncodeError:
+        print(text.encode("ascii", "replace").decode(), file=sys.stderr)
+
+
+def _ask(reason: str) -> int:
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "ask",
+        "permissionDecisionReason": reason,
+    }}))
     return EXIT_ALLOW
+
+
+def _failed(what: str, *, destructive: bool) -> int:
+    message = f"Engram {what}"
+    if os.environ.get("ENGRAM_HOOK_STRICT", "").strip().lower() in ("1", "true", "yes"):
+        _say(message)
+        return EXIT_BLOCK
+    if destructive:
+        return _ask(f"{message}\nThis command is destructive, so please check it yourself.")
+    _say(message)
+    return EXIT_ALLOW
+
+
+def _explain(result, note: str) -> str:
+    word = {"block": "BLOCK", "confirm": "CONFIRM"}[result.action]
+    lines = [f"{word}  Engram blast-radius: tier={result.risk_tier}",
+             f"  operation:   {result.operation}"]
+    if result.target:
+        lines.append(f"  target:      {result.target}")
+    lines += [f"  environment: {result.environment or '(unknown)'}",
+              f"  resources:   {len(result.resolved_resources)}",
+              f"  dependents:  {len(result.dependents)}",
+              "  reasons:"]
+    lines += [f"    - {r}" for r in result.reasons[:8]]
+    if note:
+        lines.append(f"    - {note}")
+    if result.action == "block":
+        lines += ["",
+                  "Do not retry this or work around it. Tell the user what it would destroy and let "
+                  "them decide.",
+                  "They can run it themselves in a terminal, or restart Claude Code with "
+                  "ENGRAM_HOOK_ALLOW=red (logged)."]
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _extract_command(payload: dict[str, Any]) -> str:
-    """Extract the bash command string from Claude Code's PreToolUse JSON.
+def _extract_command(payload: Any) -> str:
+    """The Bash command in a PreToolUse payload, or "" for any other tool.
 
-    Claude Code's documented shape:
-
-        {
-          "tool_name": "Bash",
-          "tool_input": {"command": "...", "description": "..."}
-        }
-
-    Older / experimental forms also appear:
-
-        {"tool": "Bash", "tool_input": {"command": "..."}}
-        {"name": "Bash", "input": {"command": "..."}}
+    Documented shape: {"tool_name": "Bash", "tool_input": {"command": "..."}}.
+    Older forms used "tool"/"name" and "input".
     """
     if not isinstance(payload, dict):
         return ""
-
-    tool_name = (
-        payload.get("tool_name")
-        or payload.get("tool")
-        or payload.get("name", "")
-    )
-    if str(tool_name).lower() not in ("bash", "shell", "execute_bash"):
+    tool = payload.get("tool_name") or payload.get("tool") or payload.get("name") or ""
+    if str(tool).lower() not in ("bash", "shell", "execute_bash"):
         return ""
-
-    tool_input = (
-        payload.get("tool_input")
-        or payload.get("input")
-        or {}
-    )
-    if not isinstance(tool_input, dict):
+    args = payload.get("tool_input") or payload.get("input") or {}
+    if not isinstance(args, dict):
         return ""
-
-    return str(tool_input.get("command", "") or tool_input.get("cmd", ""))
-
-
-def _render(intent, result) -> None:
-    """Write the human-readable assessment to stderr."""
-    tag = {"block": "❌  BLOCK", "confirm": "⚠️  CONFIRM",
-           "proceed": "✓  PROCEED"}.get(result.action, "?")
-    color = {"red": "\033[31m", "orange": "\033[33m",
-             "green": "\033[32m"}.get(result.risk_tier, "")
-    reset = "\033[0m" if color else ""
-
-    print(file=sys.stderr)
-    print(f"{color}{tag}  Engram blast-radius: tier={result.risk_tier}{reset}",
-          file=sys.stderr)
-    print(f"  operation:   {intent.operation}", file=sys.stderr)
-    print(f"  target:      {intent.target or '(none extracted)'}", file=sys.stderr)
-    print(f"  environment: {result.environment or '(unknown)'}", file=sys.stderr)
-    print(f"  resources:   {len(result.resolved_resources)}", file=sys.stderr)
-    print(f"  dependents:  {len(result.dependents)}", file=sys.stderr)
-    if result.reasons:
-        print("  reasons:", file=sys.stderr)
-        for r in result.reasons[:6]:
-            print(f"    - {r}", file=sys.stderr)
-    if result.action == "block":
-        print(file=sys.stderr)
-        print("  To override this block, set ENGRAM_HOOK_ALLOW=red and re-run.",
-              file=sys.stderr)
-        print("  This override is logged in the memory table for audit.",
-              file=sys.stderr)
+    return str(args.get("command") or args.get("cmd") or "")
 
 
-def _audit_override(intent, result) -> None:
-    """Log the override to the memory table so post-hoc review is possible."""
+def _audit_override(result) -> None:
+    """Log the override to the memory table so it can be reviewed later."""
     try:
         import hashlib
         from datetime import datetime, timezone
+
         from engram.config import load_config
         from engram.db import open_db
 
@@ -181,14 +184,12 @@ def _audit_override(intent, result) -> None:
         conn = open_db(cfg)
         now = datetime.now(timezone.utc).isoformat()
         content = (
-            f"OVERRIDE: user set ENGRAM_HOOK_ALLOW for a {result.risk_tier} "
-            f"operation: '{intent.operation}' on '{intent.target}'. "
+            f"OVERRIDE: ENGRAM_HOOK_ALLOW let a {result.risk_tier} operation through: "
+            f"'{result.operation}' on '{result.target}'. "
             f"Resolved {len(result.resolved_resources)} resources, "
             f"{len(result.dependents)} dependents, environment={result.environment}."
         )
-        mid = hashlib.sha256(
-            f"override|{now}|{intent.operation}|{intent.target}".encode()
-        ).hexdigest()[:16]
+        mid = hashlib.sha256(f"override|{now}|{content}".encode()).hexdigest()[:16]
         conn.execute(
             """
             INSERT INTO memory(id, content, memory_type, source, project_path,
@@ -199,18 +200,15 @@ def _audit_override(intent, result) -> None:
             """,
             (mid, content, now, now),
         )
-    except Exception:
-        # Audit failure must not break the override path.
-        pass
+        conn.close()
+    except Exception as exc:
+        # The override itself must still work, but say that it was not recorded.
+        _say(f"Engram could not log this override: {exc}")
 
 
-def _failure_exit() -> int:
-    """Default-allow on classifier/DB failure unless STRICT is set."""
-    if os.environ.get("ENGRAM_HOOK_STRICT", "").strip() in ("1", "true", "yes"):
-        return EXIT_BLOCK
-    return EXIT_ALLOW
+def main() -> None:
+    sys.exit(run())
 
 
-def _log_failure(msg: str) -> None:
-    """Best-effort log to stderr so the user sees something went wrong."""
-    print(f"engram-hook: {msg}", file=sys.stderr)
+if __name__ == "__main__":
+    main()

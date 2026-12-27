@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "engram-devops"
-version = "0.4.1"
+version = "0.5.0"
 description = "Local-first DevOps context and blast-radius layer for AI coding agents"
 readme = "README.md"
 license = {text = "MIT"}
@@ -22,24 +22,19 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Software Development :: Libraries",
     "Topic :: System :: Systems Administration",
 ]
 
 dependencies = [
-    "sqlite-vec>=0.1.6",
-    "mcp>=1.2,<3",
+    "mcp>=1.22,<3",
     "click>=8.1.0",
     "rich>=13.0.0",
     "pyyaml>=6.0",
-    "tree-sitter>=0.23",
-    "tree-sitter-language-pack>=0.4",
 ]
 
 [project.optional-dependencies]
-embed = [
-    "fastembed>=0.5.0",
-]
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
@@ -55,6 +50,9 @@ Issues = "https://github.com/Pulkit-debug/engram/issues"
 [project.scripts]
 engram = "engram.cli:main"
 engram-mcp = "engram.mcp_server:main"
+engram-hook = "engram.hook.main:main"
+# `uvx engram-devops`, which is how MCP clients start a server from its package name.
+engram-devops = "engram.mcp_server:main"
 
 [tool.setuptools.packages.find]
 include = ["engram*"]
@@ -65,6 +63,7 @@ engram = ["schema.sql"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.ruff]
 line-length = 100

@@ -1,0 +1,12 @@
+{
+  "name": "engram",
+  "description": "Blast-radius checks for infrastructure commands",
+  "owner": { "name": "Pulkit Verma" },
+  "plugins": [
+    {
+      "name": "engram",
+      "source": "./plugin",
+      "description": "Checks what an infrastructure command would destroy before Claude runs it."
+    }
+  ]
+}

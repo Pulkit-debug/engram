@@ -14,7 +14,7 @@ from engram.db import open_db
 def tmp_db(tmp_path) -> sqlite3.Connection:
     """A throw-away SQLite DB initialised with the engram schema."""
     cfg = Config(data_dir=tmp_path / "data", log_dir=tmp_path / "logs",
-                 watch_paths=[], embeddings_enabled=False)
+                 watch_paths=[])
     cfg.ensure_dirs()
     conn = open_db(cfg)
     yield conn
@@ -24,7 +24,7 @@ def tmp_db(tmp_path) -> sqlite3.Connection:
 @pytest.fixture()
 def tmp_cfg(tmp_path) -> Config:
     cfg = Config(data_dir=tmp_path / "data", log_dir=tmp_path / "logs",
-                 watch_paths=[], embeddings_enabled=False)
+                 watch_paths=[])
     cfg.ensure_dirs()
     return cfg
 

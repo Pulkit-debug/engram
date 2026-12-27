@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import re
+import warnings
 from pathlib import Path
 
 from engram.extractors.base import (
@@ -18,8 +19,10 @@ from engram.extractors.base import (
 )
 
 
-_OS_ENVIRON_RE = re.compile(r'os\.environ(?:\.get)?\s*\(?\s*["\']([A-Z_][A-Z0-9_]*)["\']')
-_OS_ENVIRON_SUB_RE = re.compile(r'os\.environ\s*\[\s*["\']([A-Z_][A-Z0-9_]*)["\']')
+# Fallback for files ast cannot parse (Python 2, templates).
+_ENV_READ_RE = re.compile(
+    r"(?:\bos\.)?(?:\bgetenv\s*\(|\benviron(?:\.get\s*\(|\.pop\s*\(|\s*\[))\s*[\"']([A-Za-z_]\w*)[\"']"
+    r"(?!\s*\]\s*=[^=])")
 
 
 class PythonExtractor(BaseExtractor):
@@ -28,68 +31,60 @@ class PythonExtractor(BaseExtractor):
         result.technologies.append("python")
 
         try:
-            tree = ast.parse(content, filename=str(path))
-        except SyntaxError:
-            # Still harvest env refs via regex (the file may be partially-broken
-            # config or a template).
-            self._regex_env_pass(content, path, result)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")  # the code's own SyntaxWarnings
+                nodes = list(ast.walk(ast.parse(content, filename=str(path))))
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            _emit(result, path, "env_ref", _ENV_READ_RE.findall(content))
             return result
 
-        for node in ast.walk(tree):
+        env_refs: list[str] = []
+        for node in nodes:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                self._emit_function(node, result, path)
+                _emit(result, path, "function", [node.name])
             elif isinstance(node, ast.ClassDef):
-                self._emit_class(node, result, path)
+                _emit(result, path, "class", [node.name])
             elif isinstance(node, ast.Import):
                 for alias in node.names:
-                    result.entities.append(ExtractedEntity(
-                        name=alias.name, entity_type="import",
-                        value=alias.asname or "",
-                        context_snippet=f"import {alias.name}",
-                    ))
+                    _emit(result, path, "import", [alias.name], alias.asname or "")
             elif isinstance(node, ast.ImportFrom):
-                mod = node.module or ""
+                mod = "." * node.level + (node.module or "")
                 for alias in node.names:
-                    full = f"{mod}.{alias.name}" if mod else alias.name
-                    result.entities.append(ExtractedEntity(
-                        name=full, entity_type="import",
-                        value=alias.asname or "",
-                        context_snippet=f"from {mod} import {alias.name}",
-                    ))
-
-        # Env refs (os.environ usage) — quick regex pass over raw source.
-        self._regex_env_pass(content, path, result)
+                    full = f"{mod}.{alias.name}" if node.module else f"{mod}{alias.name}"
+                    _emit(result, path, "import", [full], alias.asname or "")
+            elif name := _env_name(node):
+                env_refs.append(name)
+        _emit(result, path, "env_ref", list(dict.fromkeys(env_refs)))
         return result
 
-    def _emit_function(self, node, result, path):
-        result.entities.append(ExtractedEntity(
-            name=node.name, entity_type="function",
-            context_snippet=f"def {node.name}() in {path.name}",
-        ))
 
-    def _emit_class(self, node, result, path):
+def _emit(result: ExtractionResult, path: Path, entity_type: str, names: list[str],
+          value: str = "") -> None:
+    for name in names:
         result.entities.append(ExtractedEntity(
-            name=node.name, entity_type="class",
-            context_snippet=f"class {node.name} in {path.name}",
-        ))
+            name=name, entity_type=entity_type, value=value,
+            context_snippet=f"{entity_type} {name} in {path.name}"))
 
-    def _regex_env_pass(self, content: str, path: Path, result: ExtractionResult):
-        seen: set[str] = set()
-        for m in _OS_ENVIRON_RE.finditer(content):
-            name = m.group(1)
-            if name in seen:
-                continue
-            seen.add(name)
-            result.entities.append(ExtractedEntity(
-                name=name, entity_type="env_ref",
-                context_snippet=f"os.environ in {path.name}",
-            ))
-        for m in _OS_ENVIRON_SUB_RE.finditer(content):
-            name = m.group(1)
-            if name in seen:
-                continue
-            seen.add(name)
-            result.entities.append(ExtractedEntity(
-                name=name, entity_type="env_ref",
-                context_snippet=f"os.environ[...] in {path.name}",
-            ))
+
+def _is_environ(node: ast.AST) -> bool:
+    """os.environ, or environ after `from os import environ`."""
+    return (isinstance(node, ast.Attribute) and node.attr == "environ") or (
+        isinstance(node, ast.Name) and node.id == "environ")
+
+
+def _env_name(node: ast.AST) -> str:
+    """The variable read by os.getenv(X), os.environ[X], os.environ.get(X) or `X in os.environ`."""
+    key: ast.AST | None = None
+    if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load) and _is_environ(node.value):
+        key = node.slice
+    elif isinstance(node, ast.Call) and (node.args or node.keywords):
+        func = node.func
+        name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+        if name == "getenv" or (isinstance(func, ast.Attribute) and _is_environ(func.value)
+                                and name in ("get", "pop", "setdefault")):
+            key = node.args[0] if node.args else next(
+                (k.value for k in node.keywords if k.arg == "key"), None)
+    elif isinstance(node, ast.Compare) and len(node.ops) == 1 \
+            and isinstance(node.ops[0], (ast.In, ast.NotIn)) and _is_environ(node.comparators[0]):
+        key = node.left
+    return key.value if isinstance(key, ast.Constant) and isinstance(key.value, str) else ""

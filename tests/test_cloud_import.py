@@ -46,8 +46,8 @@ def _patch_aws(monkeypatch, responses: dict[tuple[str, ...], dict]):
             if key[:len(k)] == k:
                 return _mk_completed(json.dumps(v))
         return _mk_completed("{}")
-    monkeypatch.setattr("engram.cloud.aws_import.subprocess.run", fake_run)
-    monkeypatch.setattr("engram.cloud.aws_import.shutil.which", lambda x: "/usr/local/bin/aws")
+    monkeypatch.setattr("engram.cloud.common.run_process", fake_run)
+    monkeypatch.setattr("engram.cloud.common.shutil.which", lambda x: "/usr/local/bin/aws")
 
 
 def _patch_kubectl(monkeypatch, responses: dict[str, dict]):
@@ -67,8 +67,8 @@ def _patch_kubectl(monkeypatch, responses: dict[str, dict]):
                 payload = responses.get(kind, {"items": []})
                 return _mk_completed(json.dumps(payload))
         return _mk_completed("{}")
-    monkeypatch.setattr("engram.cloud.kubectl_import.subprocess.run", fake_run)
-    monkeypatch.setattr("engram.cloud.kubectl_import.shutil.which", lambda x: "/usr/local/bin/kubectl")
+    monkeypatch.setattr("engram.cloud.common.run_process", fake_run)
+    monkeypatch.setattr("engram.cloud.common.shutil.which", lambda x: "/usr/local/bin/kubectl")
 
 
 # ---------------------------------------------------------------------------
@@ -167,7 +167,7 @@ def test_aws_import_ec2_uses_name_tag(tmp_db, monkeypatch):
 
 def test_aws_import_handles_cli_not_found(tmp_db, monkeypatch):
     from engram.cloud.aws_import import import_aws
-    monkeypatch.setattr("engram.cloud.aws_import.shutil.which", lambda x: None)
+    monkeypatch.setattr("engram.cloud.common.shutil.which", lambda x: None)
     stats = import_aws(tmp_db, kinds=["rds"])
     assert stats.inserted == 0
     assert any("AWS CLI not found" in r[1] for r in stats.errors)
@@ -180,8 +180,8 @@ def test_aws_import_handles_unauthenticated(tmp_db, monkeypatch):
         if "get-caller-identity" in argv:
             return _mk_completed("Unable to locate credentials", returncode=255)
         return _mk_completed("{}")
-    monkeypatch.setattr("engram.cloud.aws_import.subprocess.run", fake_run)
-    monkeypatch.setattr("engram.cloud.aws_import.shutil.which", lambda x: "/usr/local/bin/aws")
+    monkeypatch.setattr("engram.cloud.common.run_process", fake_run)
+    monkeypatch.setattr("engram.cloud.common.shutil.which", lambda x: "/usr/local/bin/aws")
 
     stats = import_aws(tmp_db, kinds=["rds"])
     assert stats.inserted == 0
@@ -275,7 +275,7 @@ def test_kubectl_import_picks_up_image_tech_edges(tmp_db, monkeypatch):
 
 def test_kubectl_import_handles_kubectl_missing(tmp_db, monkeypatch):
     from engram.cloud.kubectl_import import import_cluster
-    monkeypatch.setattr("engram.cloud.kubectl_import.shutil.which", lambda x: None)
+    monkeypatch.setattr("engram.cloud.common.shutil.which", lambda x: None)
     stats = import_cluster(tmp_db, kinds=["Deployment"])
     assert stats.inserted == 0
     assert any("kubectl not found" in r[1] for r in stats.errors)
@@ -298,7 +298,7 @@ def test_kubectl_import_drift_with_yaml(tmp_db, tmp_path, monkeypatch):
         encoding="utf-8",
     )
     cfg = Config(data_dir=tmp_path / "data", log_dir=tmp_path / "logs",
-                 watch_paths=[repo], embeddings_enabled=False)
+                 watch_paths=[repo])
     cfg.ensure_dirs()
     index_paths(tmp_db, cfg)
 

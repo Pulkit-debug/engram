@@ -1,413 +1,307 @@
-"""Engram MCP server — DevOps context and blast-radius layer.
+"""Engram MCP server: ten tools over stdio.
 
-Ten tools exposed over MCP stdio:
+  blast_radius    what an operation would hit, before running it
+  infra_context   what one service, resource or file is
+  dependents_of   what relies on it
+  service_map     which services depend on which
+  trace_env_var   where an env var is defined and read
+  infra_diff      infrastructure files changed lately
+  verify_context  whether an Engram-written AGENTS.md is intact
+  remember / recall / forget   notes that outlive a session
 
-  blast_radius     — Risk assessment BEFORE any destructive operation. The
-                     killer feature: would have prevented DataTalks.Club.
-  infra_context    — Structured cross-repo context for a service or file,
-                     token-budget aware.
-  trace_env_var    — Where is an env var defined? Where is it consumed?
-  dependents_of    — Reverse-lookup. "What services use Redis?"
-  infra_diff       — Infra files changed in the last N days.
-  service_map      — Compact dependency graph for one or all services.
-  verify_context   — Anti-poisoning check on Engram-emitted artifacts.
-  remember/recall/forget — Persistent memory for DevOps decisions.
+Run with `engram-mcp`, `engram serve` or `python -m engram.mcp_server`.
 
-Run directly: python -m engram.mcp_server
-Or via CLI:   engram serve
+The logic lives in `engram.mcp_tools` and `engram.safety`. This module opens the
+database for each call, so a later `engram index` or `engram clear` is seen at
+once, and turns every failure into an answer the agent can act on.
 """
 
 from __future__ import annotations
 
-import json
+import functools
 import logging
-from typing import Any
+import sqlite3
+from contextlib import contextmanager
+from typing import Annotated, Any, Callable, Iterator
+
+from mcp.types import ToolAnnotations
+from pydantic import Field, ValidationError
 
 try:
     from mcp.server.mcpserver import MCPServer as FastMCP  # mcp 2.x
+    from mcp.server.mcpserver.exceptions import ToolError
 except ModuleNotFoundError:
     from mcp.server.fastmcp import FastMCP  # mcp 1.x
+    from mcp.server.fastmcp.exceptions import ToolError
 
-from engram.config import load_config
-from engram.db import open_db
+from engram.config import Config, EngramError, load_config
+from engram.db import compact_if_pending, explain_error, open_db
+from engram.mcp_tools.respond import ToolProblem, clean, dump
 
 logger = logging.getLogger(__name__)
 
-mcp = FastMCP(
-    name="engram",
-    instructions=(
-        "Engram is a local-first DevOps context and safety layer for AI coding agents. "
-        "It knows about every Dockerfile, Terraform module, Kubernetes manifest, Helm "
-        "chart, Jenkinsfile, docker-compose file, and env file across every repo on "
-        "this machine, and it knows which resources are in production. "
-        "\n\n"
-        "MANDATORY: Before running any destructive operation against infrastructure "
-        "(terraform destroy, kubectl delete, helm uninstall, docker rm, rm -rf on "
-        "infra files), call `blast_radius` FIRST and follow its recommendation. "
-        "Past production incidents (DataTalks.Club Feb 2026, PocketOS April 2026) "
-        "involved agents acting on infrastructure without this check. "
-        "\n\n"
-        "When asked about cross-repo relationships, env vars, or service dependencies, "
-        "prefer Engram tools over reading files individually — they save tokens and "
-        "produce more accurate structural answers."
-    ),
-)
+INSTRUCTIONS = """\
+Engram indexes the infrastructure files on this machine (Dockerfiles, Compose, Kubernetes, Helm, \
+Terraform, CloudFormation, CI pipelines, .env files) and answers questions about them: what \
+exists, which environment it belongs to, and what depends on it.
+
+- Before deleting, destroying or overwriting infrastructure, call blast_radius with the exact \
+command. On `block`, do not run it: show the user the reasons and let them decide. On `confirm`, \
+ask the user first.
+- For "what is X", "what uses X" and "where is X set", infra_context, dependents_of and \
+trace_env_var answer across every indexed repo in one call.
+- Engram knows what `engram index` last read, not the live state of a cluster or cloud account, \
+unless that was imported. "Nothing found" means "not in the index", not "safe" or "unused".
+- Credentials are shown as <redacted>.\
+"""
 
 
-# Module-level cache. Initialized on first tool call.
-_conn = None
-_config = None
+class _Server(FastMCP):
+    """Rejected arguments get the same JSON errors as everything else."""
+
+    async def call_tool(self, name: str, arguments: dict[str, Any], *args: Any, **kwargs: Any):
+        try:
+            return await super().call_tool(name, arguments, *args, **kwargs)
+        except ToolError as exc:
+            if not isinstance(exc.__cause__, ValidationError):
+                raise
+            problems = [f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.__cause__.errors()]
+            # ToolError text reaches the client as it is, marked as an error.
+            raise ToolError(dump({"error": "bad_arguments", "message": "; ".join(problems),
+                                  **_ON_ERROR.get(name, {})})) from None
 
 
-def _init():
-    """Lazy DB + config init. One connection per process lifetime."""
-    global _conn, _config
-    if _conn is None:
-        _config = load_config()
-        _conn = open_db(_config)
-    return _conn, _config
+mcp = _Server(name="engram", instructions=INSTRUCTIONS, log_level="WARNING")
+
+# A tool that failed must not read as a go-ahead.
+_ON_ERROR: dict[str, dict[str, Any]] = {
+    "blast_radius": {"action": "confirm", "risk_tier": "unknown",
+                     "hint": "Treat this as unassessed: ask the user before running the operation."},
+}
+
+
+def _tool(*, writes: bool = False, deletes: bool = False) -> Callable:
+    """Register a function that returns a payload as a tool that returns JSON text."""
+
+    def register(fn: Callable[..., dict[str, Any]]) -> Callable[..., str]:
+        @functools.wraps(fn)
+        def call(*args: Any, **kwargs: Any) -> str:
+            try:
+                return dump(fn(*args, **kwargs))
+            except ToolProblem as exc:
+                payload = exc.payload
+            except EngramError as exc:
+                payload = {"error": exc.code, "message": str(exc)}
+            except Exception:
+                logger.exception("%s failed", fn.__name__)
+                payload = {"error": "internal_error",
+                           "message": f"{fn.__name__} failed inside Engram. The details are in "
+                                      "the server's stderr log."}
+            return dump({**payload, **_ON_ERROR.get(fn.__name__, {})})
+
+        call.__annotations__ = {**fn.__annotations__, "return": "str"}
+        annotations = ToolAnnotations.model_validate({
+            "readOnlyHint": not writes, "destructiveHint": deletes,
+            "idempotentHint": True, "openWorldHint": False})
+        # Without structured_output=False the JSON would be sent twice.
+        mcp.tool(annotations=annotations, structured_output=False)(call)
+        return call
+
+    return register
+
+
+@contextmanager
+def _graph(*, needs_index: bool = True, create: bool = False
+           ) -> Iterator[tuple[sqlite3.Connection, Config]]:
+    """Config and database for one call."""
+    from engram.mcp_tools.targets import require_graph
+
+    config = load_config()
+    if not create and not config.db_path.exists():
+        raise ToolProblem("not_indexed", f"There is no Engram database at {config.db_path} yet.",
+                          hint="Run `engram index --path <repo directory>`, then call this again.")
+    conn = open_db(config)
+    try:
+        if needs_index:
+            require_graph(conn)
+        yield conn, config
+    except sqlite3.Error as exc:
+        raise explain_error(exc, config.db_path) from exc
+    finally:
+        conn.close()
 
 
 # ---------------------------------------------------------------------------
-# Tool 1: blast_radius — the killer feature.
+# Tools. The docstrings are what the agent reads.
 # ---------------------------------------------------------------------------
 
-@mcp.tool()
-def blast_radius(operation: str, target: str) -> str:
-    """Assess the blast radius of an operation BEFORE executing it.
+@_tool()
+def blast_radius(
+    operation: Annotated[str, Field(description=(
+        "The full shell command (\"terraform destroy\", \"kubectl delete deploy payments -n prod\") "
+        "or a short description of the operation."))],
+    target: Annotated[str, Field(description=(
+        "What it acts on, if `operation` does not name it: a resource name, terraform address, "
+        "kind/name or path."))] = "",
+    cwd: Annotated[str, Field(description=(
+        "Absolute path of the directory the command runs in. Needed for commands that act on "
+        "their directory (terraform, docker compose) and for relative paths."))] = "",
+    namespace: Annotated[str, Field(description="Kubernetes namespace, if not in the command.")] = "",
+) -> dict[str, Any]:
+    """Check what an infrastructure command would affect. Call it before running anything that deletes, destroys or changes infrastructure.
 
-    Call this BEFORE any destructive infrastructure operation. Returns a
-    structured risk assessment: tier (green/orange/red), recommended action
-    (proceed/confirm/block), the list of dependent resources, the inferred
-    environment, recent incident references, and human-readable reasons.
-
-    Args:
-        operation: The operation to assess. Examples: "terraform destroy",
-                   "kubectl delete deployment payments", "helm uninstall api",
-                   "rm -rf prod/", "docker rm -f db".
-        target:    The thing being operated on. Examples: "payments-service",
-                   "production", "prod-db", "./terraform/main.tf".
-
-    Returns: JSON string with the full BlastRadiusResult.
+    Returns `action`:
+    - "block": destructive and in production, or many things depend on it. Do not run it; show the user the reasons.
+    - "confirm": destructive in any other or unknown environment, or changes production. Ask the user first.
+    - "proceed": read-only, not an infrastructure command, or a change that nothing ties to staging or production. `reasons` says which, and whether the target is in the index at all.
+    Also returns the reasons, environment, resources matched and what depends on them. It only assesses; it never runs the command.
     """
-    from engram.safety.blast_radius import assess
+    from engram.mcp_tools.assessment import build_assessment
 
-    conn, _ = _init()
-    result = assess(conn, operation, target)
-
-    payload = {
-        "operation": result.operation,
-        "operation_class": result.operation_class,
-        "target": result.target,
-        "environment": result.environment,
-        "risk_tier": result.risk_tier,
-        "action": result.action,
-        "dependents": result.dependents,
-        "resolved_resources": [
-            {"uid": r["uid"], "kind": r["kind"], "name": r["name"],
-             "namespace": r.get("namespace", ""), "file_path": r["file_path"]}
-            for r in result.resolved_resources
-        ],
-        "incident_refs": result.incident_refs,
-        "reasons": result.reasons,
-    }
-    return json.dumps(payload, indent=2)
+    operation = clean(operation, "operation", limit=20_000)
+    target, cwd, namespace = clean(target, "target"), clean(cwd, "cwd"), clean(namespace, "namespace")
+    if not operation:
+        raise ToolProblem("bad_arguments", "operation is empty. Pass the command to assess.")
+    try:
+        with _graph() as (conn, _):
+            return build_assessment(conn, operation, target, cwd=cwd, namespace=namespace)
+    except (ToolProblem, EngramError) as exc:
+        # Names, paths and namespaces still say something without the graph.
+        return build_assessment(None, operation, target, cwd=cwd, namespace=namespace,
+                                graph_problem=str(exc))
 
 
-# ---------------------------------------------------------------------------
-# Tool 2: infra_context — structured cross-repo context.
-# ---------------------------------------------------------------------------
+@_tool()
+def infra_context(
+    target: Annotated[str, Field(description=(
+        "Resource or service name (\"payments\"), kind/name (\"deployment/payments\"), terraform "
+        "address (\"aws_db_instance.main\"), or a file or directory path, absolute or partial."))],
+    token_budget: Annotated[int, Field(description=(
+        "Approximate size limit of the answer in tokens, 150 to 12000."))] = 2000,
+) -> dict[str, Any]:
+    """Describe one service, resource or file: where it is defined in every format, its environment and risk tier, what it depends on, the env vars defined and read in its files, and recent changes. Use it instead of opening the files one by one.
 
-@mcp.tool()
-def infra_context(target: str, token_budget: int = 2000) -> str:
-    """Return structured infrastructure context for a service or file.
-
-    Replaces 5-10 raw file reads with one compressed payload covering:
-    summary, every resource (across formats), env vars (defined and consumed
-    cross-file), 1-hop dependencies, and recent changes — compressed to fit
-    `token_budget` (approximate, in tokens).
-
-    Args:
-        target:       Service name, file path, or partial path.
-        token_budget: Approximate token budget for the response (default 2000).
+    If the answer had to be shortened, `omitted` says how many entries are missing and `_compression` which details; raise token_budget to get them.
     """
     from engram.mcp_tools.context import build_infra_context
 
-    conn, _ = _init()
-    payload = build_infra_context(conn, target, token_budget=token_budget)
-    return json.dumps(payload, indent=2)
+    with _graph() as (conn, _):
+        return build_infra_context(conn, _required(target, "target"), token_budget=token_budget)
 
 
-# ---------------------------------------------------------------------------
-# Tool 3: trace_env_var
-# ---------------------------------------------------------------------------
+@_tool()
+def trace_env_var(
+    name: Annotated[str, Field(description="Variable name, for example DATABASE_URL.")],
+) -> dict[str, Any]:
+    """Find every file that defines an environment variable and every file that reads it, across all indexed repos. Hosts and plain settings are shown; credentials are redacted."""
+    from engram.mcp_tools.lookups import build_env_trace
 
-@mcp.tool()
-def trace_env_var(name: str) -> str:
-    """Find every place an env var is defined or consumed across all repos.
+    with _graph() as (conn, _):
+        return build_env_trace(conn, _required(name, "name"))
 
-    Args:
-        name: The env var name (case-sensitive convention: usually UPPERCASE).
+
+@_tool()
+def dependents_of(
+    target: Annotated[str, Field(description=(
+        "Resource or service name, kind/name, terraform address, technology (\"postgres\"), env "
+        "var name, or file path."))],
+) -> dict[str, Any]:
+    """List what depends on something: which services use Postgres, what reads this env var, what would notice if this database went away. Production dependents come first.
+
+    `via` names the resource or env var that links them when the dependency is indirect.
     """
-    from engram.graph import trace_env_var as _trace
+    from engram.mcp_tools.dependents import build_dependents
 
-    conn, _ = _init()
-    data = _trace(conn, name)
-    return json.dumps({
-        "var_name": name,
-        "defined_in": [
-            {"file": r["file_path"], "value": r.get("value", ""),
-             "project": r.get("project_path", "")}
-            for r in data["defined_in"]
-        ],
-        "referenced_in": [
-            {"file": r["file_path"], "project": r.get("project_path", "")}
-            for r in data["referenced_in"]
-        ],
-    }, indent=2)
+    with _graph() as (conn, _):
+        return build_dependents(conn, _required(target, "target"))
 
 
-# ---------------------------------------------------------------------------
-# Tool 4: dependents_of
-# ---------------------------------------------------------------------------
+@_tool()
+def infra_diff(
+    days: Annotated[int, Field(description="How many days to look back, 1 to 3650.")] = 7,
+) -> dict[str, Any]:
+    """List indexed files modified in the last N days, newest first, by file modification time as of the last `engram index` (`indexed_at`). A fresh git clone makes every file look new."""
+    from engram.mcp_tools.lookups import build_infra_diff
 
-@mcp.tool()
-def dependents_of(target: str) -> str:
-    """Reverse-lookup: what depends on this technology/service/resource?
-
-    Examples: dependents_of("postgres") -> services that use Postgres.
-              dependents_of("auth-service") -> services that depend on auth.
-
-    Args:
-        target: A service name, resource name, or technology name.
-    """
-    from engram.graph import find_resource_by_name
-    from engram.safety.blast_radius import collect_dependents
-
-    conn, _ = _init()
-    resources = find_resource_by_name(conn, target)
-
-    # Also check technology table.
-    tech_row = conn.execute(
-        "SELECT name FROM technology WHERE name = lower(?)", (target,)
-    ).fetchone()
-
-    all_dependents: list[dict[str, Any]] = []
-    seen: set[tuple[str, str]] = set()
-
-    for r in resources:
-        for dep in collect_dependents(conn, "resource", r["uid"], hops=1, limit=100):
-            key = (dep["kind"], dep["id"])
-            if key not in seen:
-                seen.add(key)
-                all_dependents.append(dep)
-
-    if tech_row:
-        for dep in collect_dependents(conn, "technology", tech_row["name"], hops=1, limit=100):
-            key = (dep["kind"], dep["id"])
-            if key not in seen:
-                seen.add(key)
-                all_dependents.append(dep)
-
-    return json.dumps({
-        "target": target,
-        "dependent_count": len(all_dependents),
-        "dependents": all_dependents,
-    }, indent=2)
+    with _graph() as (conn, _):
+        return build_infra_diff(conn, days)
 
 
-# ---------------------------------------------------------------------------
-# Tool 5: infra_diff
-# ---------------------------------------------------------------------------
-
-@mcp.tool()
-def infra_diff(days: int = 7) -> str:
-    """List infrastructure files changed in the last N days.
-
-    Args:
-        days: Look-back window in days. Default 7.
-    """
-    from datetime import datetime, timedelta, timezone
-
-    conn, _ = _init()
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
-    rows = conn.execute(
-        """
-        SELECT f.path, f.name, f.modified_at, f.risk_tier, f.project_path,
-               p.name AS project_name
-        FROM file f
-        LEFT JOIN project p ON p.path = f.project_path
-        WHERE f.modified_at >= ?
-        ORDER BY f.modified_at DESC
-        LIMIT 200
-        """,
-        (cutoff,),
-    ).fetchall()
-    return json.dumps({
-        "window_days": days,
-        "count": len(rows),
-        "files": [dict(r) for r in rows],
-    }, indent=2)
-
-
-# ---------------------------------------------------------------------------
-# Tool 6: service_map
-# ---------------------------------------------------------------------------
-
-@mcp.tool()
-def service_map(scope: str = "all") -> str:
-    """Compact dependency map between services across all infrastructure formats.
-
-    Returns adjacency list + Mermaid diagram source. Each node carries the
-    formats it spans, its environments, and the worst risk tier seen across
-    its resources.
-
-    Args:
-        scope: 'all' for the full map, or a service name to narrow to one
-               service and its direct neighbors.
-    """
+@_tool()
+def service_map(
+    scope: Annotated[str, Field(description=(
+        "\"all\", or one service name to get just that service and its direct neighbours."))] = "all",
+) -> dict[str, Any]:
+    """Map which services depend on which, as an adjacency list and a Mermaid diagram. Resources that share a name count as one service. A large map is cut to the production and best-connected services, and `omitted` says how many were left out."""
     from engram.mcp_tools.service_map import build_service_map
 
-    conn, _ = _init()
-    return json.dumps(build_service_map(conn, scope), indent=2)
+    with _graph() as (conn, _):
+        return build_service_map(conn, clean(scope, "scope"))
 
 
-# ---------------------------------------------------------------------------
-# Tool 7: verify_context — anti-poisoning.
-# ---------------------------------------------------------------------------
+@_tool()
+def verify_context(
+    file_path: Annotated[str, Field(description="Path to the AGENTS.md, CLAUDE.md or INFRA.md.")],
+) -> dict[str, Any]:
+    """Check that the section Engram wrote into an AGENTS.md, CLAUDE.md or INFRA.md has not been edited since. `status` is "verified", "tampered" or "unverifiable" (nothing to check against; `message` says why). `up_to_date` says whether the index still agrees with it. Text outside that section is not checked."""
+    from engram.mcp_tools.lookups import build_verification
 
-@mcp.tool()
-def verify_context(file_path: str) -> str:
-    """Verify an Engram-emitted artifact (AGENTS.md, CLAUDE.md, INFRA.md).
-
-    Returns whether the file's current contents match the signature Engram
-    recorded when it last emitted the file. Detects tampering and drift.
-
-    Args:
-        file_path: Path to the artifact to verify.
-    """
-    from pathlib import Path
-    from engram.output.codified import detect_drift
-
-    conn, cfg = _init()
-    row = conn.execute(
-        "SELECT kind, content_hash, signature, emitted_at FROM emission WHERE path = ?",
-        (file_path,),
-    ).fetchone()
-    if not row:
-        return json.dumps({
-            "file_path": file_path,
-            "verified": False,
-            "reason": "no emission record for this path — Engram never wrote this file",
-        }, indent=2)
-
-    drift = detect_drift(conn, cfg, Path(file_path))
-    return json.dumps({
-        "file_path": file_path,
-        "verified": not drift.get("drift", True),
-        "kind": row["kind"],
-        "emitted_at": row["emitted_at"],
-        "on_disk_signature": drift.get("on_disk_signature"),
-        "recorded_signature": row["signature"],
-        "current_signature": drift.get("current_signature"),
-        "drift_reason": drift.get("reason"),
-    }, indent=2)
+    with _graph(needs_index=False) as (conn, config):
+        return build_verification(conn, config, clean(file_path, "file_path"))
 
 
-# ---------------------------------------------------------------------------
-# Tools 8-10: memory.
-# ---------------------------------------------------------------------------
-
-@mcp.tool()
+@_tool(writes=True)
 def remember(
-    content: str,
-    memory_type: str = "observation",
-    service: str = "",
-    project: str = "",
-    file_path: str = "",
-) -> str:
-    """Store a DevOps observation, decision, convention, error, or runbook.
+    content: Annotated[str, Field(description=(
+        "The fact itself, specific enough to make sense in another session. Up to 10000 characters."))],
+    memory_type: Annotated[str, Field(
+        description="What kind of note it is.",
+        json_schema_extra={"enum": ["observation", "decision", "convention", "error", "runbook"]},
+    )] = "observation",
+    service: Annotated[str, Field(description="Service it is about, if any.")] = "",
+    project: Annotated[str, Field(description="Project path it is about, if any.")] = "",
+    file_path: Annotated[str, Field(description="File it is about, if any.")] = "",
+) -> dict[str, Any]:
+    """Save a note about this infrastructure for later sessions: a decision, a convention, an incident, a runbook step. blast_radius shows "error" and "runbook" notes that mention its target. Credentials are redacted before saving. Returns the note's id."""
+    from engram.mcp_tools import memory
 
-    Args:
-        content:     The thing to remember (plain text, be specific).
-        memory_type: One of: observation, decision, convention, error, runbook.
-        service:     Optional service this memory relates to.
-        project:     Optional project path.
-        file_path:   Optional file path.
-    """
-    import hashlib
-    from datetime import datetime, timezone
-
-    conn, _ = _init()
-    valid = {"observation", "decision", "convention", "error", "runbook"}
-    if memory_type not in valid:
-        memory_type = "observation"
-    mid = hashlib.sha256(
-        f"{content[:200]}|{memory_type}|{service}|{project}".encode("utf-8", errors="replace")
-    ).hexdigest()[:16]
-    now = datetime.now(timezone.utc).isoformat()
-    conn.execute(
-        """
-        INSERT INTO memory(id, content, memory_type, source, project_path,
-                           file_path, service_name, created_at, accessed_at,
-                           access_count, importance)
-        VALUES (?, ?, ?, 'mcp', ?, ?, ?, ?, ?, 0, 1.0)
-        ON CONFLICT(id) DO UPDATE SET
-            content=excluded.content,
-            accessed_at=excluded.accessed_at,
-            access_count=memory.access_count + 1
-        """,
-        (mid, content, memory_type, project, file_path, service, now, now),
-    )
-    return json.dumps({"id": mid, "memory_type": memory_type, "stored": True}, indent=2)
+    content = clean(content, "content", limit=memory.MAX_CONTENT)
+    with _graph(needs_index=False, create=True) as (conn, _):
+        return memory.remember(conn, content, clean(memory_type, "memory_type") or "observation",
+                               clean(service, "service"), clean(project, "project"),
+                               clean(file_path, "file_path"))
 
 
-@mcp.tool()
-def recall(query: str, service: str = "", limit: int = 10) -> str:
-    """Retrieve memories relevant to a query.
+@_tool()
+def recall(
+    query: Annotated[str, Field(description=(
+        "Words to look for, in any order. Empty lists the most recent notes."))] = "",
+    service: Annotated[str, Field(description="Only notes saved for this service.")] = "",
+    limit: Annotated[int, Field(description="How many notes to return, 1 to 50.")] = 10,
+) -> dict[str, Any]:
+    """Search saved notes. The ones that match the most query words come first."""
+    from engram.mcp_tools import memory
 
-    Args:
-        query:   What you want to remember.
-        service: Optional service scope.
-        limit:   Max memories to return.
-    """
-    conn, _ = _init()
-    q = f"%{query.lower()}%"
-    if service:
-        rows = conn.execute(
-            """
-            SELECT id, content, memory_type, service_name, project_path, created_at
-            FROM memory
-            WHERE service_name = ? AND lower(content) LIKE ?
-            ORDER BY created_at DESC
-            LIMIT ?
-            """,
-            (service, q, limit),
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            """
-            SELECT id, content, memory_type, service_name, project_path, created_at
-            FROM memory
-            WHERE lower(content) LIKE ?
-            ORDER BY created_at DESC
-            LIMIT ?
-            """,
-            (q, limit),
-        ).fetchall()
-    return json.dumps({
-        "query": query,
-        "count": len(rows),
-        "memories": [dict(r) for r in rows],
-    }, indent=2)
+    with _graph(needs_index=False, create=True) as (conn, _):
+        return memory.recall(conn, clean(query, "query"), clean(service, "service"), limit)
 
 
-@mcp.tool()
-def forget(memory_id: str) -> str:
-    """Delete a memory by id."""
-    conn, _ = _init()
-    cur = conn.execute("DELETE FROM memory WHERE id = ?", (memory_id,))
-    return json.dumps({"id": memory_id, "deleted": cur.rowcount > 0}, indent=2)
+@_tool(writes=True, deletes=True)
+def forget(
+    memory_id: Annotated[str, Field(description="Id returned by recall or remember.")],
+) -> dict[str, Any]:
+    """Permanently delete one saved note."""
+    from engram.mcp_tools import memory
+
+    with _graph(needs_index=False, create=True) as (conn, _):
+        return memory.forget(conn, clean(memory_id, "memory_id"))
+
+
+def _required(value: str, name: str) -> str:
+    value = clean(value, name)
+    if not value:
+        raise ToolProblem("bad_arguments", f"{name} is empty.")
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -416,7 +310,16 @@ def forget(memory_id: str) -> str:
 
 def run_server() -> None:
     """Start the MCP server with stdio transport."""
-    _init()
+    try:
+        # Upgrade an older database now, not in the middle of the first call. A broken
+        # config or database is reported by the tools, so the server starts anyway.
+        config = load_config()
+        if config.db_path.exists():
+            conn = open_db(config)
+            compact_if_pending(conn)
+            conn.close()
+    except (EngramError, sqlite3.Error) as exc:
+        logger.warning("%s", exc)
     mcp.run(transport="stdio")
 
 

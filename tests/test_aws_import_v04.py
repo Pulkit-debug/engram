@@ -30,8 +30,8 @@ def _patch_aws(monkeypatch, responses: dict[tuple[str, ...], dict]):
                 return _mk(json.dumps(v))
         return _mk("{}")
 
-    monkeypatch.setattr("engram.cloud.aws_import.subprocess.run", fake_run)
-    monkeypatch.setattr("engram.cloud.aws_import.shutil.which",
+    monkeypatch.setattr("engram.cloud.common.run_process", fake_run)
+    monkeypatch.setattr("engram.cloud.common.shutil.which",
                         lambda x: "/usr/local/bin/aws")
 
 
@@ -241,15 +241,13 @@ def test_kms_uses_alias_when_present(tmp_db, monkeypatch):
             ],
         },
         ("kms", "list-aliases"): {
-            "Aliases": [{"AliasName": "alias/prod-data"}],
+            "Aliases": [{"AliasName": "alias/prod-data", "TargetKeyId": "abc-key"},
+                        {"AliasName": "alias/aws/unused"}],
         },
     })
     import_aws(tmp_db, kinds=["kms"], region="us-east-1")
     names = {r["name"] for r in tmp_db.execute("SELECT name FROM resource").fetchall()}
-    # First key gets the alias name (the mock returns it for any list-aliases).
-    # Second key would also resolve to the alias because the mock isn't
-    # per-key-id specific. The intent here is shape, not exact matching.
-    assert any("prod-data" in n or n.endswith("-key") for n in names)
+    assert names == {"prod-data", "no-alias-key"}
 
 
 def test_acm_certificates(tmp_db, monkeypatch):
@@ -391,7 +389,7 @@ def test_blast_radius_blocks_on_kms_in_prod(tmp_db, monkeypatch):
             "Keys": [{"KeyId": "abc", "KeyArn": "arn:aws:kms:us-east-1:1:key/abc"}],
         },
         ("kms", "list-aliases"): {
-            "Aliases": [{"AliasName": "alias/prod-payments-encryption"}],
+            "Aliases": [{"AliasName": "alias/prod-payments-encryption", "TargetKeyId": "abc"}],
         },
     })
     import_aws(tmp_db, kinds=["kms"], region="us-east-1")

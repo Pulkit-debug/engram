@@ -103,3 +103,49 @@ def test_assess_destructive_destination_propagates_dependents(tmp_db):
     result = assess(tmp_db, "terraform destroy", "prod_db")
     dep_kinds = {d["kind"] for d in result.dependents}
     assert "resource" in dep_kinds
+
+
+# ---------------------------------------------------------------------------
+# Dependents versus parts, and what a count may decide.
+# ---------------------------------------------------------------------------
+
+def _res(conn, kind, name, path):
+    upsert_file(conn, FileRow(path=path, project_path="", name=path.rsplit("/", 1)[-1],
+                              extension=".yaml", size_bytes=1, content_hash=path,
+                              modified_at="2026-05-14T00:00:00Z", risk_tier="orange"))
+    uid = resource_uid(kind, name, "", path)
+    upsert_resource(conn, ResourceRow(uid=uid, file_path=path, kind=kind, name=name))
+    return uid
+
+
+def _edge(conn, src, dst, rel):
+    upsert_edge(conn, EdgeSpec(src_kind="resource", src_id=src, dst_kind="resource", dst_id=dst,
+                               rel_type=rel))
+
+
+def test_many_dependents_alone_never_block(tmp_db):
+    db = _res(tmp_db, "k8s:Service", "ledger", "/r/a.yaml")
+    for i in range(12):
+        _edge(tmp_db, _res(tmp_db, "k8s:Deployment", f"user-{i}", f"/r/{i}.yaml"), db, "DEPENDS_ON")
+    result = assess(tmp_db, "kubectl delete service ledger")
+    assert (result.action, result.risk_tier, len(result.dependents)) == ("confirm", "orange", 12)
+    assert any("12 dependent" in r for r in result.reasons)
+
+
+def test_parts_and_packaging_are_not_dependents(tmp_db):
+    chart = _res(tmp_db, "helm:chart", "shop", "/r/Chart.yaml")
+    _edge(tmp_db, _res(tmp_db, "helm:values", "shop", "/r/values.yaml"), chart, "CONFIGURES")
+    for i in range(3):
+        _edge(tmp_db, _res(tmp_db, "k8s:ConfigMap", f"part-{i}", f"/r/t{i}.yaml"), chart, "BELONGS_TO")
+    result = assess(tmp_db, "helm uninstall shop")
+    assert result.dependents == []
+    assert len(result.also_removed) == 3
+    assert any("3 more thing(s) go with it" in r for r in result.reasons)
+
+
+def test_copies_of_one_dependent_count_once(tmp_db):
+    pay = _res(tmp_db, "k8s:Service", "pay", "/r/base.yaml")
+    for i in range(4):
+        _edge(tmp_db, _res(tmp_db, "k8s:Deployment", "checkout", f"/r/copy{i}.yaml"), pay, "DEPENDS_ON")
+    result = assess(tmp_db, "kubectl delete service pay")
+    assert [d["name"] for d in result.dependents] == ["checkout"]

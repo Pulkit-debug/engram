@@ -61,9 +61,13 @@ done
 
 echo
 echo "## Emit AGENTS.md"
-EMIT_TARGET="$DB_DIR/AGENTS.md"
-"$ENGRAM" emit-agents-md --target "$EMIT_TARGET" 2>&1 | head -3
-echo "  written: $EMIT_TARGET ($(wc -l < "$EMIT_TARGET") lines)"
+# The summary covers the directory it is written to, so it has to be made inside the repo.
+EMITTED="$REPO/ENGRAM_CHECK.md"
+[ ! -e "$EMITTED" ] || { echo "$EMITTED already exists; not touching it." >&2; exit 1; }
+trap 'rm -f "$EMITTED"' EXIT
+"$ENGRAM" emit-agents-md --target "$EMITTED"
+cp "$EMITTED" "$DB_DIR/AGENTS.md"
+echo "  copy kept: $DB_DIR/AGENTS.md ($(wc -l < "$EMITTED" | tr -d ' ') lines)"
 echo
 echo "## Check-drift (must be 'up to date' right after emit)"
-"$ENGRAM" check-drift --target "$EMIT_TARGET" 2>&1 | head -3
+"$ENGRAM" check-drift --target "$EMITTED"

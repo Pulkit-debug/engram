@@ -1,47 +1,28 @@
-# Wiring Engram into Cursor
-
-## One-line install
+# Engram in Cursor
 
 ```bash
 pipx install engram-devops
-engram init
-engram index --path ~/projects
+engram init --path ~/projects
 engram mcp install --target cursor
 ```
 
-This writes the engram entry to `~/.cursor/mcp.json` (or
-`~/Library/Application Support/Cursor/...` on macOS) without disturbing
-other MCP servers in the file. Restart Cursor.
+This adds `engram` to `~/.cursor/mcp.json` and leaves other servers alone. Restart Cursor, then ask
+in agent mode:
 
-## Verify
+> Use engram to check what `terraform destroy` would delete in infra/prod.
 
-Open Cursor, start a new chat in agent mode, ask:
-
-> Use engram to check the blast radius of `terraform destroy` on `prod-db`
-
-Cursor's agent should call `blast_radius` and surface the response.
-
-## Manual JSON
+To add it by hand:
 
 ```json
-{
-  "mcpServers": {
-    "engram": {
-      "command": "engram",
-      "args": ["serve"],
-      "env": {}
-    }
-  }
-}
+{ "mcpServers": { "engram": { "command": "engram-mcp" } } }
 ```
 
-## Notes for Cursor users
+If Cursor cannot find `engram-mcp`, use the full path that `which engram-mcp` prints.
 
-- Cursor's MCP support is rate-limited to N parallel tool calls; Engram tools
-  are fast (<100ms typical) so this rarely matters.
-- Cursor caches MCP server discovery — if you change the config, fully
-  restart Cursor, not just reload the window.
-- For workspaces with very large indexed graphs (>10k resources), pass
-  `--limit` flags to keep response payloads under Cursor's 8 KB tool result
-  cap. (`infra_context` defaults to `token_budget=2000` which keeps you well
-  under.)
+**There is no hook for Cursor.** Nothing is blocked: the agent has to decide to ask. A rule helps,
+for example in `AGENTS.md`:
+
+> Before any command that deletes or destroys infrastructure, call Engram's `blast_radius` tool with
+> the exact command. If it says `block`, do not run it. If it says `confirm`, ask first.
+
+`engram emit-agents-md` writes a similar instruction, together with a list of production resources.

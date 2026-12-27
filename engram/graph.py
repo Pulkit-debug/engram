@@ -272,6 +272,11 @@ def get_file(conn: sqlite3.Connection, path: str) -> dict[str, Any] | None:
     return dict(row) if row else None
 
 
+def like_escape(text: str) -> str:
+    """Escape LIKE wildcards. Use with ESCAPE '\\'."""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def find_resource_by_name(
     conn: sqlite3.Connection, name: str, *, kind_prefix: str | None = None,
 ) -> list[dict[str, Any]]:
@@ -292,8 +297,12 @@ def find_resources_for_service(
 ) -> list[dict[str, Any]]:
     """A service is a logical concept that may span repos. We resolve it via:
       1. Explicit resource_service mapping (if user declared it).
-      2. Name-prefix heuristic (resources named `<service>-*` or matching exactly).
+      2. Name-prefix heuristic (resources named `<service>-*` or matching exactly),
+         or a Kubernetes namespace of that name.
     """
+    # "" would match every resource without a namespace.
+    if not service_name:
+        return []
     explicit = conn.execute(
         """
         SELECT r.* FROM resource r
@@ -309,10 +318,10 @@ def find_resources_for_service(
     rows = conn.execute(
         """
         SELECT * FROM resource
-        WHERE name = ? OR name LIKE ? OR namespace = ?
+        WHERE name = ? OR name LIKE ? ESCAPE '\\' OR namespace = ?
         ORDER BY kind, name
         """,
-        (service_name, f"{service_name}-%", service_name),
+        (service_name, like_escape(service_name) + "-%", service_name),
     ).fetchall()
     return [_inflate(r) for r in rows]
 
@@ -347,6 +356,34 @@ def get_edges_to(
             (dst_kind, dst_id),
         ).fetchall()
     return [_edge_inflate(r) for r in rows]
+
+
+def describe_node(conn: sqlite3.Connection, kind: str, ident: str) -> dict[str, Any]:
+    """Turn an edge endpoint into something a person or an agent can act on.
+
+    Edges store ids. A resource uid like "46c1f3e828e2" means nothing to a reader,
+    so every response that lists edges should pass the endpoint through here.
+    """
+    if kind == "resource":
+        row = conn.execute(
+            "SELECT kind, name, namespace, environment, risk_tier, file_path "
+            "FROM resource WHERE uid = ?", (ident,),
+        ).fetchone()
+        if row:
+            return {"kind": "resource", "id": ident, "label": f"{row['kind']} {row['name']}",
+                    "name": row["name"], "resource_kind": row["kind"],
+                    "namespace": row["namespace"], "environment": row["environment"],
+                    "risk_tier": row["risk_tier"], "file_path": row["file_path"]}
+    elif kind == "entity":
+        row = conn.execute(
+            "SELECT name, entity_type, file_path FROM entity WHERE uid = ?", (ident,),
+        ).fetchone()
+        if row:
+            return {"kind": "entity", "id": ident, "label": row["name"], "name": row["name"],
+                    "entity_type": row["entity_type"], "file_path": row["file_path"]}
+    elif kind == "file":
+        return {"kind": "file", "id": ident, "label": ident, "name": ident, "file_path": ident}
+    return {"kind": kind, "id": ident, "label": ident, "name": ident}
 
 
 def trace_env_var(conn: sqlite3.Connection, var_name: str) -> dict[str, list[dict[str, Any]]]:
