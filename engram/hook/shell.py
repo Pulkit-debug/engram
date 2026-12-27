@@ -16,6 +16,8 @@ import os
 import re
 from dataclasses import dataclass, field
 
+from engram.host import local_path
+
 _MAX_DEPTH = 6
 _SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "ash"})
 _KEYWORDS = frozenset({
@@ -283,7 +285,7 @@ def _join(cwd: str, target: str) -> str:
         if not home:
             return ""
         target = "~" + (home[1] or "")
-    target = os.path.expanduser(target)
+    target = local_path(target)
     if os.path.isabs(target):
         return os.path.normpath(target)
     return os.path.normpath(os.path.join(cwd, target)) if cwd else ""
@@ -344,7 +346,7 @@ def parse(command: str, cwd: str = "", *, _depth: int = 0) -> list[SimpleCommand
 
 def read_text(name: str, cwd: str, limit: int = 64 * 1024) -> str:
     """A small local file named by a command, or "" if it can't be read."""
-    path = os.path.expanduser(name)
+    path = local_path(name)
     if not os.path.isabs(path):
         path = os.path.join(cwd, path) if cwd else ""
     try:

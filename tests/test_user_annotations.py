@@ -11,6 +11,8 @@ Covers:
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from engram.graph import (
     FileRow, ProjectRow, ResourceRow,
     get_user_annotations, remove_user_annotation, resource_uid,
@@ -157,7 +159,7 @@ def test_notes_follow_a_resource_to_another_file(tmp_db, tmp_cfg, tmp_path):
     def index():
         index_paths(tmp_db, tmp_cfg, paths=[repo])
         rows = tmp_db.execute("SELECT uid, file_path FROM resource WHERE name = 'ledger'").fetchall()
-        return {r["file_path"].rsplit("/", 1)[-1]: r["uid"] for r in rows}
+        return {Path(r["file_path"]).name: r["uid"] for r in rows}
 
     upsert_user_annotation(tmp_db, target_uid=index()["main.tf"], key="owner", value="payments")
     (repo / "main.tf").write_text('resource "aws_s3_bucket" "logs" {}\n', encoding="utf-8")

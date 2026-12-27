@@ -31,6 +31,7 @@ from engram.graph import (
     RISK_GREEN, RISK_ORANGE, RISK_RED,
     describe_node, get_edges_to, get_user_annotations, like_escape,
 )
+from engram.host import local_path
 
 if TYPE_CHECKING:
     from engram.hook.classifier import CommandIntent
@@ -282,7 +283,8 @@ def assess(
 
     intent = classify(operation, cwd)
     if not intent.is_infra_command:
-        intent = CommandIntent(operation, "", True, op_class=classify_operation(operation), cwd=cwd)
+        intent = CommandIntent(operation, "", True, op_class=classify_operation(operation),
+                               cwd=local_path(cwd))
     intent.operation = operation
     target = (target or "").strip()
     if target and target not in intent.targets:

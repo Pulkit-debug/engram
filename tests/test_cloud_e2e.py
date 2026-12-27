@@ -545,7 +545,7 @@ resource "aws_sqs_queue" "payments" { name = "never-imported" }
                                    exit_code=None))
     assert verdict["environment"] == "production"
     assert verdict["risk_tier"] == "red"
-    assert env_file in json.dumps(verdict["dependents"])
+    assert env_file in [d["id"] for d in verdict["dependents"]]
 
     report = json.loads(cloud.run("drift", "--json", exit_code=1))
     databases = {r["name"]: r for r in report["untracked_cloud"] if r["kind"] == "aws:rds:DBInstance"}

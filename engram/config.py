@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
+from engram.host import local_path
+
 # No third-party imports up here: the hook loads this module before every
 # infrastructure command. yaml is imported only when there is a file to parse.
 
@@ -220,4 +222,4 @@ def _as_list(value: Any) -> list[Any]:
 
 
 def _expand(p: str | Path) -> Path:
-    return Path(os.path.expanduser(os.path.expandvars(str(p)))).resolve()
+    return Path(local_path(os.path.expandvars(str(p)))).resolve()

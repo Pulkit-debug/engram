@@ -12,7 +12,8 @@ Restart Claude Code. The two installs are independent; use either or both.
 ## The hook
 
 `hook-install` adds a `PreToolUse` entry to `~/.claude/settings.json` and leaves your other hooks
-alone. From then on, for every command in Claude Code's Bash tool:
+alone. From then on, for every command in Claude Code's Bash tool, or its PowerShell
+tool on Windows:
 
 | Engram says | Claude Code |
 |---|---|

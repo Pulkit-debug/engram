@@ -532,3 +532,13 @@ def test_a_file_changed_by_another_process_while_linking(tmp_db, tmp_cfg, tmp_pa
     other.close()
     assert len(calls) == 2
     assert dangling(tmp_db) == 0
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux allows such names")
+def test_a_name_that_is_not_utf8_does_not_stop_the_run(work, tmp_db, tmp_cfg):
+    (work / "good.tf").write_text('resource "aws_vpc" "good" {}\n', encoding="utf-8")
+    with open(os.fsencode(work) + b"/caf\xe9.tf", "wb") as f:
+        f.write(b'resource "aws_vpc" "bad" {}\n')
+    stats = index_paths(tmp_db, tmp_cfg, paths=[work])
+    assert names(tmp_db, "tf:%") == ["good"]
+    assert any("not valid UTF-8" in w for w in stats.warnings)

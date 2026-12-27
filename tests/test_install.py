@@ -269,11 +269,11 @@ def test_empty_configs_are_fine(text):
 def test_config_is_utf8_whatever_the_locale(fake_home):
     (fake_home / "Projekte Ü").mkdir()
     _config(f"watch_paths: [{json.dumps(str(fake_home / 'Projekte Ü'), ensure_ascii=False)}]\n")
-    code = "from engram import config as c; import sys, pathlib; print(ascii(c.load_config(pathlib.Path(sys.argv[1])).watch_paths[0].name))"
+    code = "from engram import config as c; import sys, pathlib; print(c.load_config(pathlib.Path(sys.argv[1])).watch_paths[0].is_dir())"
     out = subprocess.run([sys.executable, "-X", "utf8=0", "-c", code, str(config_module._USER_CONFIG_FILE)],
                          env={**os.environ, "LC_ALL": "C", "PYTHONCOERCECLOCALE": "0", "HOME": str(fake_home)},
                          cwd=Path(__file__).parent.parent, capture_output=True, text=True)
-    assert out.stdout.strip() == "'Projekte \\xdc'", out.stderr
+    assert out.stdout.strip() == "True", out.stderr
 
 
 @pytest.mark.parametrize("before, kept", [
@@ -284,7 +284,7 @@ def test_config_is_utf8_whatever_the_locale(fake_home):
 def test_adding_a_watch_path_keeps_the_rest_of_the_file(fake_home, before, kept):
     path = _config(before)
     old = [str(p) for p in config_module._as_list((yaml.safe_load(before) or {}).get("watch_paths"))]
-    new = fake_home / "my code: ünï"
+    new = fake_home / ("my code # ünï" if os.name == "nt" else "my code: ünï")
     new.mkdir()
     assert add_watch_paths([new]) == [str(new.resolve())]
     assert add_watch_paths([new, new]) == []
@@ -340,6 +340,6 @@ def test_hook_install_ignores_another_engram_on_path(tmp_path, monkeypatch):
             (folder / name).chmod(0o755)
     monkeypatch.setattr(sys, "executable", str(ours / "python"))
     monkeypatch.setenv("PATH", str(other))
-    assert installer._engram_command() == str(ours / "engram-hook")
+    assert installer._desired_hook()["command"] == str(ours / "engram-hook")
     (ours / "engram-hook").unlink()
-    assert "engram.hook.main" in installer._engram_command()
+    assert "engram.hook.main" in installer._desired_hook()["command"]

@@ -9,6 +9,7 @@ import sqlite3
 from dataclasses import dataclass, field
 from typing import Any
 
+from engram.host import local_path
 from engram.safety.resolve import like_escape, resolve
 
 from .respond import ToolProblem
@@ -55,7 +56,7 @@ def _files_of(resources: list[dict[str, Any]]) -> list[str]:
 
 
 def _files_at(conn: sqlite3.Connection, target: str, cwd: str) -> list[str]:
-    path = os.path.normpath(os.path.join(cwd, os.path.expanduser(target)))
+    path = os.path.normpath(os.path.join(cwd, local_path(target)))
     for p in dict.fromkeys((path, os.path.realpath(path))):
         rows = conn.execute(
             "SELECT path FROM file WHERE path = ? OR substr(path, 1, ?) = ? ORDER BY path",

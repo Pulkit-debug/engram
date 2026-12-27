@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from engram.config import EngramError
 from engram.graph import trace_env_var
+from engram.host import local_path
 from engram.redact import redact_value
 
 from .respond import ToolProblem, fit, shorten
@@ -74,7 +75,7 @@ def build_verification(conn: sqlite3.Connection, config: "Config", file_path: st
 
     if not file_path:
         raise ToolProblem("bad_arguments", "file_path is empty.")
-    path = Path(os.path.abspath(os.path.expanduser(file_path)))
+    path = Path(os.path.abspath(local_path(file_path)))
     result = verify_emission(conn, config, path)
     if result["emitted_at"] is None and (old := _old_record(conn, result["path"])):
         result.update(emitted_at=old["emitted_at"], reason=(

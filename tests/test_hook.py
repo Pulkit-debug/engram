@@ -344,7 +344,7 @@ def test_installer_creates_new_settings(tmp_path, monkeypatch):
     assert "hooks" in config
     pre = config["hooks"]["PreToolUse"]
     assert len(pre) == 1
-    assert pre[0]["matcher"] == "Bash"
+    assert pre[0]["matcher"] == "Bash|PowerShell"
     assert any("engram" in h["command"] and "hook" in h["command"]
                for h in pre[0]["hooks"])
 
@@ -372,15 +372,9 @@ def test_installer_preserves_existing_hooks(tmp_path, monkeypatch):
     result = install_hook("claude-code", dry_run=False)
     assert result["action"] == "created"
 
-    config = json.loads((tmp_path / "settings.json").read_text())
-    bash_matcher = next(m for m in config["hooks"]["PreToolUse"]
-                        if m["matcher"] == "Bash")
-    # Both hooks must be present.
-    commands = [h["command"] for h in bash_matcher["hooks"]]
-    assert any("some-other-hook" in c for c in commands)
-    assert any("engram" in c and "hook" in c for c in commands)
-    # Write matcher untouched.
-    assert any(m["matcher"] == "Write" for m in config["hooks"]["PreToolUse"])
+    pre = json.loads((tmp_path / "settings.json").read_text())["hooks"]["PreToolUse"]
+    assert pre[:2] == pre_existing["hooks"]["PreToolUse"]
+    assert [m["matcher"] for m in pre] == ["Bash", "Write", "Bash|PowerShell"]
 
 
 def test_installer_idempotent(tmp_path, monkeypatch):
@@ -393,14 +387,26 @@ def test_installer_idempotent(tmp_path, monkeypatch):
     install_hook("claude-code", dry_run=False)
     second = install_hook("claude-code", dry_run=False)
     assert second["action"] == "unchanged"
-    # Only one engram entry.
-    config = json.loads((tmp_path / "settings.json").read_text())
-    bash_matcher = next(m for m in config["hooks"]["PreToolUse"]
-                        if m["matcher"] == "Bash")
-    engram_entries = [h for h in bash_matcher["hooks"]
-                      if isinstance(h.get("command"), str)
-                      and "engram" in h["command"] and "hook" in h["command"]]
-    assert len(engram_entries) == 1
+    pre = json.loads((tmp_path / "settings.json").read_text())["hooks"]["PreToolUse"]
+    assert len(pre) == 1 and len(pre[0]["hooks"]) == 1
+
+
+def test_installer_moves_the_entry_of_an_older_version(tmp_path, monkeypatch):
+    """Older versions watched the Bash tool only, so PowerShell went unchecked on Windows."""
+    path = tmp_path / "settings.json"
+    monkeypatch.setattr("engram.hook.installer._claude_settings_path", lambda: path)
+    from engram.hook.installer import install_hook, uninstall_hook
+
+    other = {"type": "command", "command": "/usr/local/bin/some-other-hook"}
+    old = {"type": "command", "command": "/old/bin/engram-hook"}
+    path.write_text(json.dumps({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [other, old]}]}}))
+    assert install_hook("claude-code")["action"] == "updated"
+    pre = json.loads(path.read_text())["hooks"]["PreToolUse"]
+    assert pre[0] == {"matcher": "Bash", "hooks": [other]}
+    assert pre[1]["matcher"] == "Bash|PowerShell" and len(pre[1]["hooks"]) == 1
+    assert install_hook("claude-code")["action"] == "unchanged"
+    assert uninstall_hook("claude-code")["action"] == "removed"
+    assert json.loads(path.read_text())["hooks"]["PreToolUse"] == [{"matcher": "Bash", "hooks": [other]}]
 
 
 def test_installer_uninstall(tmp_path, monkeypatch):

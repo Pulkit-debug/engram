@@ -325,7 +325,7 @@ def test_helm_templates_resolve_inside_their_chart(index):
     assert repo.edge_files() == {("one/templates/deploy.yaml", "one/templates/config.yaml"),
                                  ("two/templates/deploy.yaml", "two/templates/config.yaml")}
     tiers = dict(repo.conn.execute(
-        "SELECT file_path LIKE '%/one/%', risk_tier FROM resource WHERE kind = 'k8s:Deployment'").fetchall())
+        "SELECT replace(file_path, '\\', '/') LIKE '%/one/%', risk_tier FROM resource WHERE kind = 'k8s:Deployment'").fetchall())
     assert tiers == {1: "red", 0: "green"}      # only one of them has production values
 
 

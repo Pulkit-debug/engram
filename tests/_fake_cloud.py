@@ -407,6 +407,7 @@ def kubectl(state: dict, args: list[str]) -> None:
 
 
 def main(cli: str, args: list[str]) -> None:
+    sys.stdout.reconfigure(encoding="utf-8")
     with open(os.environ["FAKE_CLOUD_LOG"], "a", encoding="utf-8") as f:
         f.write(json.dumps([cli, *args]) + "\n")
     state = json.loads(Path(os.environ["FAKE_CLOUD_STATE"]).read_text(encoding="utf-8"))

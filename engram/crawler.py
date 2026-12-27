@@ -321,6 +321,12 @@ class _Crawl:
 
     def _index(self, path: str, root: str) -> None:
         try:
+            path.encode("utf-8")
+        except UnicodeEncodeError:              # Linux allows any bytes in a name; SQLite does not
+            self.stats.files_skipped += 1
+            self.stats.warn(f"Skipping {ascii(path)}: its name is not valid UTF-8.")
+            return
+        try:
             stat = os.stat(path)
             if stat.st_size > self.config.max_file_size_kb * 1024:
                 self.stats.files_skipped += 1

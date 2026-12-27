@@ -102,7 +102,6 @@ def ask_hook(tree, monkeypatch, capsys):
     return run
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="the matrix uses POSIX paths")
 @pytest.mark.parametrize("case", _CASES, ids=[f"{c[0]}:{c[1][:60]}" for c in _CASES])
 def test_matrix(ask_hook, case):
     want, command = case[0], case[1].encode().decode("unicode_escape")

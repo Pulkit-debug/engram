@@ -33,7 +33,7 @@ EXIT_BLOCK = 2
 def run() -> int:
     """Read stdin, classify, assess, answer. Returns the exit code."""
     try:
-        raw = sys.stdin.read()
+        raw = _read_stdin()
         if not raw.strip():
             return EXIT_ALLOW
         payload = json.loads(raw)
@@ -152,8 +152,14 @@ def _explain(result, note: str) -> str:
 # Helpers
 # ---------------------------------------------------------------------------
 
+def _read_stdin() -> str:
+    """The payload is UTF-8 whatever the locale. One bad byte must not switch the check off."""
+    data = getattr(sys.stdin, "buffer", sys.stdin).read()
+    return data.decode("utf-8-sig", "replace") if isinstance(data, bytes) else data
+
+
 def _extract_command(payload: Any) -> str:
-    """The Bash command in a PreToolUse payload, or "" for any other tool.
+    """The shell command in a PreToolUse payload, or "" for any other tool.
 
     Documented shape: {"tool_name": "Bash", "tool_input": {"command": "..."}}.
     Older forms used "tool"/"name" and "input".
@@ -161,12 +167,18 @@ def _extract_command(payload: Any) -> str:
     if not isinstance(payload, dict):
         return ""
     tool = payload.get("tool_name") or payload.get("tool") or payload.get("name") or ""
-    if str(tool).lower() not in ("bash", "shell", "execute_bash"):
+    tool = str(tool).lower()
+    if tool not in ("bash", "shell", "execute_bash", "powershell"):
         return ""
     args = payload.get("tool_input") or payload.get("input") or {}
     if not isinstance(args, dict):
         return ""
-    return str(args.get("command") or args.get("cmd") or "")
+    command = str(args.get("command") or args.get("cmd") or "")
+    if tool == "powershell":
+        from engram.hook.powershell import to_sh
+
+        return to_sh(command)
+    return command
 
 
 def _audit_override(result) -> None:
@@ -207,6 +219,9 @@ def _audit_override(result) -> None:
 
 
 def main() -> None:
+    from engram.host import utf8_pipes
+
+    utf8_pipes()
     sys.exit(run())
 
 

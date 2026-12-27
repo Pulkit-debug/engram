@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sqlite3
+from pathlib import Path
 
 import pytest
 
@@ -267,10 +268,12 @@ def test_blast_radius_ignores_other_commands(shop):
 
 
 def test_blast_radius_on_a_huge_target_stays_small(shop):
+    root = Path("/work/huge").absolute()
+    shop.file(str(root / "cm.yaml"))
     for i in range(2000):
-        shop.resource("k8s:ConfigMap", f"cm-{i}", K8S)
-    text = server.blast_radius("rm -rf /work/shop")
-    assert len(text) <= 20_000 and json.loads(text)["resource_count"] == 2005
+        shop.resource("k8s:ConfigMap", f"cm-{i}", str(root / "cm.yaml"))
+    text = server.blast_radius(f"rm -rf {root.as_posix()}")
+    assert len(text) <= 20_000 and json.loads(text)["resource_count"] == 2000
 
 
 # --- when there is nothing to answer from ---------------------------------------

@@ -114,6 +114,7 @@ def test_exit_codes_are_documented(run):
 def test_output_is_plain_and_unwrapped_when_piped(indexed, tmp_path):
     """Names with brackets are not markup, and a long line is one line."""
     name = "[red]x[/red]" + "y" * 150
+    # Read as UTF-8: that is what an agent does, whatever code page Windows uses.
     out = subprocess.run([sys.executable, "-m", "engram.cli", "assess", "terraform destroy", name],
                          capture_output=True, text=True, encoding="utf-8",
                          env={**os.environ, "PYTHONPATH": str(Path(__file__).parents[1])})

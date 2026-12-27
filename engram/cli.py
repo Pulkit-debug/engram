@@ -18,6 +18,7 @@ from rich.table import Table
 
 from engram.config import EngramError, add_watch_paths, load_config, write_default_user_config
 from engram.db import explain_error, integrity_check, open_db, schema_version
+from engram.host import utf8_pipes
 
 console = Console()
 logger = logging.getLogger(__name__)
@@ -1006,6 +1007,7 @@ def mcp_uninstall(target: str) -> None:
 
 
 def main() -> None:
+    utf8_pipes()
     cli()
 
 

@@ -87,7 +87,8 @@ A command that has nothing to do with these adds about 40 ms.
 
 It is a guard rail, not a sandbox.
 
-- It only sees commands in Claude Code's Bash tool. A Python script that deletes a bucket, or an
+- It only sees commands in Claude Code's Bash and PowerShell tools. PowerShell cloud cmdlets such
+  as `Remove-AzResourceGroup` are not recognised. A Python script that deletes a bucket, or an
   MCP server that talks to your cloud directly, gets past it.
 - It knows production by names, tags, folders, namespaces, profiles, contexts and what you tell it.
   If nothing says a database is production, you get a question instead of a block. Tell it once:

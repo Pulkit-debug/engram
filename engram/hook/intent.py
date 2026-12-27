@@ -6,6 +6,7 @@ import os
 from dataclasses import dataclass, field
 
 from engram.hook.shell import SimpleCommand
+from engram.host import local_path
 
 DESTRUCTIVE = "destructive"
 MUTATING = "mutating"
@@ -119,7 +120,7 @@ def _paths(cmd: SimpleCommand, names: list[str]) -> list[str]:
     for name in names:
         if not name or name == "-" or "://" in name or "$" in name:
             continue
-        p = os.path.expanduser(name)
+        p = local_path(name)
         if not os.path.isabs(p) and cmd.cwd:
             p = os.path.join(cmd.cwd, p)
         out.append(os.path.normpath(p))

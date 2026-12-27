@@ -14,6 +14,7 @@ import sqlite3
 from typing import Any, Iterable
 
 from engram.graph import _inflate, find_resources_for_service, like_escape
+from engram.host import local_path
 
 _TF_ADDRESS = re.compile(r"^(?:module\.[\w\-]+(?:\[[^\]]*\])?\.)*(?:data\.)?"
                          r"(?P<type>[a-z][a-z0-9]*_[\w]+)\.(?P<name>[\w\-]+)(?:\[.*\])?$")
@@ -73,11 +74,10 @@ def files_at(conn: sqlite3.Connection, path: str) -> int:
     """How many indexed files live at or below a path (with or without resources)."""
     total = 0
     for p in {path, os.path.realpath(path)}:
-        p = p.rstrip("/\\") or p
-        prefix = p.rstrip("/") + "/"
+        base = p.rstrip("/\\")
         total = max(total, conn.execute(
-            "SELECT count(*) FROM file WHERE path = ? OR substr(path, 1, ?) = ?",
-            (p, len(prefix), prefix)).fetchone()[0])
+            "SELECT count(*) FROM file WHERE path = ? OR substr(path, 1, ?) IN (?, ?)",
+            (base or p, len(base) + 1, base + "/", base + "\\")).fetchone()[0])
     return total
 
 
@@ -134,7 +134,7 @@ def resolve(conn: sqlite3.Connection, target: str, *,
             return found, "cloud identifier"
 
     if "/" in target or "\\" in target or re.search(r"\.(tf|ya?ml|json|tfvars)$", target):
-        path = os.path.expanduser(target)
+        path = local_path(target)
         candidates = [path] if os.path.isabs(path) else [os.path.join(cwd, path)] if cwd else []
         for candidate in candidates:
             found = resources_at(conn, os.path.normpath(candidate))

@@ -21,6 +21,7 @@ from engram.hook.intent import (
     DESTRUCTIVE, MUTATING, READ, CommandIntent, _is_dry_run, _none, _parse_args, _paths,
 )
 from engram.hook.shell import ShellParseError, SimpleCommand, basename, parse
+from engram.host import local_path
 
 __all__ = ["DESTRUCTIVE", "MUTATING", "READ", "CommandIntent", "classify", "classify_all"]
 
@@ -702,6 +703,7 @@ def classify_all(command: str, cwd: str = "") -> list[CommandIntent]:
     text = (command or "").strip()
     if not text:
         return []
+    cwd = local_path(cwd)
     try:
         commands = parse(text, cwd)
     except (ShellParseError, RecursionError):
