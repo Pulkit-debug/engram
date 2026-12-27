@@ -54,7 +54,7 @@ def run(agent: str = "claude-code") -> int:
     if not command:
         return EXIT_ALLOW
 
-    from engram.hook.classifier import classify_all
+    from engram.hook.classifier import classify_all, looks_destructive
 
     cwd = str(payload.get("cwd") or "")
     if not cwd and isinstance(payload.get("workspace_roots"), list) and payload["workspace_roots"]:
@@ -62,7 +62,7 @@ def run(agent: str = "claude-code") -> int:
     try:
         classes = {i.op_class for i in classify_all(command, cwd)}
     except Exception as exc:
-        return _failed(f"could not read the command: {exc}", destructive=False)
+        return _failed(f"could not read the command: {exc}", destructive=looks_destructive(command))
     # The usual case, answered before the database is even opened.
     if not classes - {"read"}:
         return EXIT_ALLOW

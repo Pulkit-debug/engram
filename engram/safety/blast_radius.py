@@ -367,7 +367,7 @@ def assess_intent(
 
     # Step 5: tier and action.
     tier = tier_for_environment(result.environment)
-    if op_class == "destructive" and intent.restorable and tier == RISK_GREEN:
+    if op_class == "destructive" and intent.routine and tier == RISK_GREEN:
         result.risk_tier, result.action = RISK_GREEN, "proceed"
     elif op_class == "destructive":
         # Only production is ever blocked. A count of dependents is reported, not judged:

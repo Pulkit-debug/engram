@@ -112,7 +112,7 @@ def _is_ours(hook: Any) -> bool:
             continue
         command = " ".join([hook[key], *map(str, args if isinstance(args, list) else [])])
         command = re.sub(r"['\"]?\s+['\"]?--agent['\"]?\s+['\"]?[\w-]+['\"]?$", "", command)
-        command = command.rstrip("'\"")
+        command = command.rstrip("'\"").lower()        # Windows finds engram-hook.EXE on PATH
         if command.endswith(("engram-hook", "engram-hook.exe", "engram.hook.main")) or \
                 ("engram" in command and command.endswith(" hook")):
             return True

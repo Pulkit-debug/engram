@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 from dataclasses import dataclass, field
 
 from engram.host import local_path
@@ -471,6 +472,10 @@ def _unwrap(argv: list[str], env: dict[str, str], cwd: str, via: str, stdin_args
         if remote:
             nested(remote[1], f"ssh {remote[0]}", "")
 
+        inside = container_command([tool, *argv[1:]])
+        if inside and inside[1]:
+            nested(shlex.join(inside[1]), f"container {inside[0]}", cwd)
+
         if tool not in _WRAPPERS:
             if argv[0].endswith((".sh", ".bash")) and _script(argv[0], cwd, nested):
                 return
@@ -546,6 +551,60 @@ def _package_script(name: str, cwd: str) -> str:
         return body if isinstance(body, str) else ""
     except (ValueError, AttributeError):
         return ""
+
+
+_CONTAINER_TOOLS = frozenset({"docker", "podman", "nerdctl", "docker-compose", "podman-compose",
+                              "kubectl", "oc", "k"})
+_CONTAINER_VALUED = frozenset(
+    "-H --host -c --context --config --log-level -f --file -p --project-name --profile --env-file "
+    "--project-directory --ansi --progress -a --attach -e --env -u --user -w --workdir --index "
+    "--detach-keys -v --volume --mount --publish --name --network --net --platform --entrypoint -l "
+    "--label --label-file -m --memory --cpus --cpu-shares --shm-size --restart --add-host --link -h "
+    "--hostname --dns --cap-add --cap-drop --gpus --ulimit --volumes-from --pull --security-opt "
+    "--device --log-driver --log-opt --expose --group-add --pid --ipc --runtime --cidfile --tmpfs "
+    "--stop-signal --stop-timeout -n --namespace --kubeconfig --cluster --container".split())
+# Images, or compose services, whose entry point is the tool itself.
+_TOOL_IMAGES = {"aws-cli": "aws", "terraform": "terraform", "opentofu": "tofu", "tofu": "tofu",
+                "terragrunt": "terragrunt", "kubectl": "kubectl", "helm": "helm", "pulumi": "pulumi",
+                "rclone": "rclone", "restic": "restic"}
+
+
+def container_command(argv: list[str]) -> tuple[str, list[str]] | None:
+    """(container, command) of `docker exec db psql ...`, `docker run image ...` and the like.
+
+    The first word after the container's name starts the command: its options are not Docker's.
+    """
+    if not argv or argv[0] not in _CONTAINER_TOOLS:
+        return None
+    kube = argv[0] in ("kubectl", "oc", "k")
+    words, entry, i = [], "", 1
+    while i < len(argv):
+        flag, eq, value = argv[i].partition("=")
+        if flag == "--":
+            return (words[1], argv[i + 1:]) if kube and words[:1] == ["exec"] and words[1:] else None
+        if not flag.startswith("-"):
+            if flag in ("compose", "container") and not words and not kube:
+                i += 1
+                continue
+            words.append(argv[i])
+            if words[0] not in ("exec", "run") or (kube and words[0] == "run"):
+                return None
+            if len(words) == 2 and not kube:
+                break
+        elif not eq and flag in _CONTAINER_VALUED:
+            i += 1
+            value = argv[i] if i < len(argv) else ""
+        if flag == "--entrypoint":
+            entry = value
+        i += 1
+    if kube or len(words) < 2:
+        return None
+    inner = argv[i + 1:]
+    if words[0] == "run":
+        tool = entry or _TOOL_IMAGES.get(re.sub(r"[:@].*", "", words[1].rsplit("/", 1)[-1]), "")
+        if tool and inner[:1] != [tool]:
+            inner = [tool, *inner]
+    return words[1], inner
 
 
 def _remote(tool: str, args: list[str]) -> tuple[str, str] | None:

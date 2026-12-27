@@ -95,6 +95,24 @@ def test_an_older_entry_is_replaced_not_doubled(home, agent):
     assert path.read_text(encoding="utf-8") == text
 
 
+@pytest.mark.parametrize("hook, ours", [
+    ({"command": "C:/Python/Scripts/engram-hook.EXE", "args": []}, True),       # as Windows spells it
+    ({"command": "C:/Python/python.exe", "args": ["-m", "engram.hook.main"]}, True),
+    ({"command": "'/a b/engram-hook' --agent codex"}, True),
+    ({"command": '"C:\\a b\\engram-hook.EXE" --agent codex'}, True),
+    ({"command": "& 'C:\\a b\\engram-hook.EXE' '--agent' 'cursor'"}, True),
+    ({"bash": "/x/engram-hook --agent copilot", "powershell": "& '/x/engram-hook' '--agent' 'copilot'"}, True),
+    ({"command": "engram hook"}, True),
+    ({"command": "./my-hook"}, False),
+    ({"command": "engram-hook-wrapper.sh"}, False),
+    ({"command": "/opt/audit --agent codex"}, False),
+    ({"prompt": "is this safe?"}, False),
+    ("engram-hook", False),
+])
+def test_our_own_entry_is_recognised(hook, ours):
+    assert installer._is_ours(hook) is ours
+
+
 @pytest.mark.parametrize("agent", AGENTS)
 @pytest.mark.parametrize("content", ["{broken", "[]", '{"hooks": []}'])
 def test_a_file_we_do_not_understand_is_left_alone(home, agent, content):
@@ -214,6 +232,15 @@ def test_when_engram_breaks_a_delete_still_does_not_run_unseen(home, monkeypatch
     assert ask(monkeypatch, capsys, agent, "terraform apply", ENGRAM_HOOK_STRICT="1")[0] == "deny"
 
 
+@pytest.mark.parametrize("agent", AGENTS)
+def test_when_the_command_cannot_be_read_its_words_decide(home, monkeypatch, capsys, agent):
+    monkeypatch.setattr("engram.hook.classifier.classify_all", lambda *a: 1 / 0)
+    for command in ("kubectl -n x delete ns prod", "docker exec db psql -c 'DROP TABLE a'"):
+        verdict, why = ask(monkeypatch, capsys, agent, command)
+        assert verdict in ("ask", "deny") and "could not read" in why
+    assert ask(monkeypatch, capsys, agent, "npm test")[0] == "allow"
+
+
 # --- the log -----------------------------------------------------------------------------------
 
 def test_log_records_what_was_stopped_but_not_the_command_line(home, monkeypatch, capsys):
@@ -256,7 +283,20 @@ def test_log_survives_damage_and_stays_small(home, monkeypatch, capsys):
     ("docker-compose down --remove-orphans", "allow"),
     ("docker compose rm -f web", "allow"),
     ("docker -H unix:///var/run/docker.sock compose down", "allow"),
+    ("docker rmi app:old", "allow"),
+    ("docker image prune -af", "allow"),
+    ("docker network rm testnet", "allow"),
+    ("docker compose exec db psql -U postgres -c 'DROP DATABASE test'", "allow"),
+    ("docker exec db sh -c 'redis-cli flushall'", "allow"),
     ("docker compose down -v", "ask"),
+    ("docker rm -f test-db", "ask"),                    # its data may be nowhere else
+    ("docker volume rm pgdata", "ask"),
+    ("docker system prune -af --volumes", "ask"),
+    ("docker exec web rm -rf /data", "ask"),
+    ("docker exec app psql -h db.acme.example -c 'DROP DATABASE shop'", "ask"),
+    ("docker -H ssh://web1 rmi app:old", "ask"),
+    ("ssh web1 docker rmi app:old", "ask"),
+    ("docker exec prod-db psql -c 'DROP DATABASE shop'", "deny"),
     ("docker compose -f compose.staging.yml down", "ask"),
     ("docker -H ssh://web1 compose down", "ask"),
     ("docker --context web1 compose down", "ask"),
@@ -265,7 +305,7 @@ def test_log_survives_damage_and_stays_small(home, monkeypatch, capsys):
     ("docker compose -p shop-prod down", "deny"),
     ("cd deploy/production && docker compose down", "deny"),
 ])
-def test_a_local_compose_down_is_not_worth_a_question(home, monkeypatch, capsys, command, verdict):
+def test_daily_docker_work_is_not_worth_a_question(home, monkeypatch, capsys, command, verdict):
     monkeypatch.delenv("DOCKER_HOST", raising=False)
     monkeypatch.setenv("DOCKER_CONTEXT", "default")
     assert ask(monkeypatch, capsys, "claude-code", command)[0] == verdict
@@ -284,6 +324,19 @@ def test_a_local_compose_down_is_not_worth_a_question(home, monkeypatch, capsys,
     ("zfs destroy tank/prod", "deny"),
     ("crontab -r", "ask"),
     ("kafka-topics.sh --bootstrap-server kafka-prod:9092 --delete --topic orders", "deny"),
+    # Writes a local file.
+    ("kustomize create --resources deployment.yaml --namespace prod", "allow"),
+    ("kustomize build overlays/prod | kubectl delete -f -", "ask"),
+    # Inside a container, where the options after its name belong to the inner command.
+    ("docker exec -it -u root db psql -h prod-db.acme.example -c 'DROP TABLE orders'", "deny"),
+    ("docker run --rm -it amazon/aws-cli:2 rds delete-db-instance --db-instance-identifier shop-prod", "deny"),
+    ("docker run --rm -v $PWD:/w -w /w hashicorp/terraform:1.9 destroy -auto-approve", "ask"),
+    ("docker compose run --rm --entrypoint kubectl tools delete ns prod", "deny"),
+    ("kubectl exec -n tools shell-0 -- aws rds delete-db-instance --db-instance-identifier shop-prod", "deny"),
+    ("docker run --rm -p 8080:80 -e A=1 nginx", "allow"),
+    ("docker run --rm node:20 sh -c 'rm -rf /tmp/x && npm test'", "allow"),
+    ("docker exec web ls -la", "allow"),
+    ("docker exec web", "allow"),
     # Asking how is not doing.
     ("terraform destroy --help", "allow"),
     ("aws rds delete-db-instance help", "allow"),

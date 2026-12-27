@@ -81,8 +81,8 @@ Setup details: [Claude Code](examples/claude_code_mcp_setup.md),
 | changes something | asks you | staging: asks, unknown: runs | runs |
 | only reads | runs | runs | runs |
 
-`docker compose down` on your own machine just runs, because the same files bring it back. With `-v`
-it asks.
+Daily work in Docker on your own machine just runs: `docker compose down`, removing an image,
+resetting a test database in a container. Anything that deletes a volume asks.
 
 It reads commands the way a shell does, so it sees through `cd infra/prod && ...`, `sudo`,
 `bash -c "..."`, pipes, heredocs, loops, `npx`, local scripts and `package.json` scripts, and

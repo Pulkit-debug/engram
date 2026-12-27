@@ -22,7 +22,7 @@ from engram.hook.intent import (
     DESTRUCTIVE, MUTATING, READ, CommandIntent, _inner_destructive, _is_dry_run, _none, _parse_args,
     _paths,
 )
-from engram.hook.shell import ShellParseError, SimpleCommand, basename, parse
+from engram.hook.shell import ShellParseError, SimpleCommand, basename, container_command, parse
 from engram.host import local_path
 
 __all__ = ["DESTRUCTIVE", "MUTATING", "READ", "CommandIntent", "classify", "classify_all"]
@@ -334,6 +334,7 @@ def _docker(cmd: SimpleCommand) -> CommandIntent:
         a = _parse_args(tail, _DOCKER_VALUED)
     op = " ".join(x for x in (tool, group, sub) if x)
     targets = a.positional
+    in_container = False
 
     if group == "context" or group == "buildx" or (group == "builder" and sub == "prune"):
         cls = READ                         # local client settings and build cache
@@ -343,13 +344,28 @@ def _docker(cmd: SimpleCommand) -> CommandIntent:
         cls = MUTATING
         targets = targets[:1] if sub == "run" else targets
     elif sub == "exec":
-        hit = _inner_destructive(targets[1:])
+        name, inner = container_command(cmd.argv) or ("", [])
+        hit = _inner_destructive(inner)
+        in_container = _is_database(hit)
         op, cls = (f"{tool} exec {hit}", DESTRUCTIVE) if hit else (op, READ)
-        targets = targets[:1]
+        targets = [name] if name else []
     else:
         cls = READ
-    return CommandIntent(op, targets[0] if targets else "", True, op, op_class=cls,
+    # An image is pulled or built again. A container or a volume may hold the only copy of data.
+    routine = (sub == "rmi" or group in ("image", "network") or in_container) and docker_is_local(
+        top.first("-H", "--host") or cmd.env.get("DOCKER_HOST", ""),
+        top.first("-c", "--context") or cmd.env.get("DOCKER_CONTEXT", ""))
+    return CommandIntent(op, targets[0] if targets else "", True, op, op_class=cls, routine=routine,
                          targets=targets, cwd=cmd.cwd, hints=hints)
+
+
+def _is_database(hit: str) -> bool:
+    """A database in a container is left alone like one on localhost.
+
+    Not files: they may be mounted from outside. A client that names another host is seen
+    separately, because the command inside the container is read too.
+    """
+    return bool(hit) and not re.match(r"rm\b|mkfs", hit, re.I)
 
 
 _COMPOSE_VALUED = frozenset({
@@ -371,24 +387,28 @@ def _docker_compose(cmd: SimpleCommand, host: str = "", context: str = "") -> Co
     op = f"docker compose {sub}"
     if sub == "down" and a.has("-v", "--volumes"):
         op += " --volumes"
+    in_container = False
     if sub in ("exec", "run"):
-        hit = _inner_destructive(targets[1:])
+        name, inner = container_command(cmd.argv) or ("", [])
+        hit = _inner_destructive(inner)
+        in_container = _is_database(hit)
         if hit:
             op, cls = f"docker compose {sub} {hit}", DESTRUCTIVE
         elif sub == "exec":
             cls = READ
-        targets = targets[:1]
+        targets = [name] if name else []
     if _is_dry_run(a):
         cls = READ
     files = a.get("-f", "--file")
     where = (_paths(cmd, [a.first("--project-directory")]) or [cmd.cwd])[0]
     hints = [*files, a.first("-p", "--project-name"), a.first("--env-file"),
              a.first("--context"), a.first("-H", "--host"), a.first("--profile")]
-    restorable = sub in ("down", "rm") and not a.has("-v", "--volumes") and docker_is_local(
+    routine = docker_is_local(
         host or a.first("-H", "--host") or cmd.env.get("DOCKER_HOST", ""),
-        context or a.first("--context") or cmd.env.get("DOCKER_CONTEXT", ""))
+        context or a.first("--context") or cmd.env.get("DOCKER_CONTEXT", "")) and (
+        not a.has("-v", "--volumes") if sub in ("down", "rm") else in_container)
     return CommandIntent(op, targets[0] if targets else "", True, op, op_class=cls,
-                         restorable=restorable,
+                         routine=routine,
                          targets=targets, cwd=where, directory_scoped=not targets and not files,
                          paths=[] if targets else _paths(cmd, files), hints=[h for h in hints if h])
 
@@ -490,7 +510,7 @@ def _find(cmd: SimpleCommand) -> CommandIntent:
 _HANDLERS: dict[str, Callable[[SimpleCommand], CommandIntent]] = {
     "terraform": _terraform, "tofu": _terraform, "terragrunt": _terraform,
     "pulumi": _pulumi_cdk, "cdk": _pulumi_cdk, "cdktf": _pulumi_cdk,
-    "kubectl": _kubectl, "oc": _kubectl, "kustomize": _kubectl, "k": _kubectl,
+    "kubectl": _kubectl, "oc": _kubectl, "k": _kubectl,
     "helm": _helm, "helmfile": _helm,
     "docker": _docker, "podman": _docker, "nerdctl": _docker,
     "docker-compose": _docker_compose, "podman-compose": _docker_compose,
@@ -507,6 +527,11 @@ _LOOKS_DESTRUCTIVE = re.compile(
     r"|\b(?:kubectl|oc)\b[^\n;|&]*\bdelete\b|\bhelm\b[^\n;|&]*\b(?:uninstall|delete)\b"
     r"|\baws\b[^\n;|&]*\b(?:delete|terminate|remove)-\w+"
     r"|\b(?:gcloud|az)\b[^\n;|&]*\bdelete\b", re.I)
+
+
+def looks_destructive(text: str) -> bool:
+    """A plain search of the text, for when it cannot be read as a command."""
+    return bool(_LOOKS_DESTRUCTIVE.search(text) or _inner_destructive([text]))
 
 
 def classify_all(command: str, cwd: str = "") -> list[CommandIntent]:
@@ -528,8 +553,11 @@ def classify_all(command: str, cwd: str = "") -> list[CommandIntent]:
     out = []
     for cmd in commands:
         handler = _HANDLERS.get(cmd.argv[0])
-        if handler is None or "--help" in cmd.argv or cmd.argv[-1] in ("-h", "help"):
+        if handler is None or "--help" in cmd.argv or cmd.argv[-1] == "-h" or \
+                (cmd.argv[0] == "aws" and cmd.argv[-1] == "help"):
             continue
+        if cmd.via.startswith("container ") and cmd.argv[0] in ("rm", "find"):
+            continue                           # its files, not ours; `docker exec` says so itself
         intent = handler(cmd)
         if not intent.is_infra_command:
             continue
@@ -537,7 +565,7 @@ def classify_all(command: str, cwd: str = "") -> list[CommandIntent]:
             intent.rationale += f" (via {cmd.via})"
             if cmd.via.startswith("ssh "):
                 intent.hints.append(cmd.via[4:])
-                intent.restorable = False      # on someone's server, "down" is an outage
+                intent.routine = False         # on someone's server, "down" is an outage
                 if intent.operation.startswith("rm"):
                     if all(re.match(r"/(?:var/)?tmp/.", t) for t in intent.targets):
                         continue

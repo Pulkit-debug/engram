@@ -43,9 +43,9 @@ class CommandIntent:
     # False when we know something destructive runs but not exactly where, as with
     # `make destroy`. That is worth a question, never a hard block.
     precise: bool = True
-    # The same files bring it back, data included: `docker compose down` without -v, on this
-    # machine. Outside production and staging that is a daily command, not worth a question.
-    restorable: bool = False
+    # Daily work in Docker on this machine: `docker compose down` without -v, removing an image,
+    # resetting a test database in a container. Not worth a question outside production and staging.
+    routine: bool = False
 
 
 def _none(why: str) -> CommandIntent:
