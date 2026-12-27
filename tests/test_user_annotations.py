@@ -11,6 +11,8 @@ Covers:
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from engram.graph import (
     FileRow, ProjectRow, ResourceRow,
     get_user_annotations, remove_user_annotation, resource_uid,
@@ -143,3 +145,34 @@ def test_user_annotation_overrides_source_environment(tmp_db):
     assert r.environment == "production"
     assert r.risk_tier == "red"
     assert r.action == "block"
+
+
+def test_notes_follow_a_resource_to_another_file(tmp_db, tmp_cfg, tmp_path):
+    from engram.crawler import index_paths
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    block = 'resource "aws_db_instance" "ledger" {\n  engine = "postgres"\n}\n'
+    (repo / "main.tf").write_text(block + 'resource "aws_s3_bucket" "logs" {}\n', encoding="utf-8")
+
+    def index():
+        index_paths(tmp_db, tmp_cfg, paths=[repo])
+        rows = tmp_db.execute("SELECT uid, file_path FROM resource WHERE name = 'ledger'").fetchall()
+        return {Path(r["file_path"]).name: r["uid"] for r in rows}
+
+    upsert_user_annotation(tmp_db, target_uid=index()["main.tf"], key="owner", value="payments")
+    (repo / "main.tf").write_text('resource "aws_s3_bucket" "logs" {}\n', encoding="utf-8")
+    (repo / "db.tf").write_text(block, encoding="utf-8")
+    assert get_user_annotations(tmp_db, index()["db.tf"]) == {"owner": "payments"}
+
+    (repo / "db.tf").rename(repo / "storage.tf")
+    assert get_user_annotations(tmp_db, index()["storage.tf"]) == {"owner": "payments"}
+
+
+def test_an_instance_id_finds_the_imported_production_server(tmp_db):
+    uid = _seed_clickops_rds(tmp_db)
+    tmp_db.execute("UPDATE resource SET kind = 'aws:ec2:Instance', environment = 'production', "
+                   "properties = '{\"native_id\": \"i-0abc123\"}' WHERE uid = ?", (uid,))
+    result = assess(tmp_db, "aws ec2 terminate-instances --instance-ids i-0abc123")
+    assert (result.action, result.environment) == ("block", "production")

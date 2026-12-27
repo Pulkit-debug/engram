@@ -1,5 +1,6 @@
--- Engram v2 schema. SQLite + sqlite-vec.
--- One DB, one file, plain-text-readable with `sqlite3 ~/.engram/engram.db`.
+-- Engram schema, v3. Applied by db.py inside one transaction, only when
+-- PRAGMA user_version says the database is new or older.
+-- One DB, one file: `sqlite3 ~/.engram/data/engram.db`.
 --
 -- Design notes:
 -- * Every table has explicit indexes on lookup columns. We do not rely on the
@@ -8,10 +9,6 @@
 --   not a derived view. Blast-radius queries must be cheap.
 -- * Every row that Engram auto-generates downstream artifacts from has a
 --   `content_hash` so signing is straightforward.
-
-PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
-PRAGMA synchronous = NORMAL;
 
 -- ---------------------------------------------------------------------------
 -- Projects: a directory containing a project marker (.git, Chart.yaml, etc.)
@@ -169,6 +166,31 @@ CREATE INDEX IF NOT EXISTS idx_memory_project ON memory(project_path);
 CREATE INDEX IF NOT EXISTS idx_memory_service ON memory(service_name);
 CREATE INDEX IF NOT EXISTS idx_memory_created ON memory(created_at);
 
+-- Full-text index behind recall(). Keyed by memory_id, not rowid: VACUUM may
+-- renumber the rowids of `memory`.
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+    memory_id UNINDEXED,
+    content,
+    service_name,
+    tokenize = 'porter unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER IF NOT EXISTS memory_fts_insert AFTER INSERT ON memory BEGIN
+    INSERT INTO memory_fts(memory_id, content, service_name)
+    VALUES (new.id, new.content, new.service_name);
+END;
+
+CREATE TRIGGER IF NOT EXISTS memory_fts_delete AFTER DELETE ON memory BEGIN
+    DELETE FROM memory_fts WHERE memory_id = old.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS memory_fts_update
+AFTER UPDATE OF id, content, service_name ON memory BEGIN
+    DELETE FROM memory_fts WHERE memory_id = old.id;
+    INSERT INTO memory_fts(memory_id, content, service_name)
+    VALUES (new.id, new.content, new.service_name);
+END;
+
 -- ---------------------------------------------------------------------------
 -- Codified-context emissions: tracks every AGENTS.md / CLAUDE.md / INFRA.md
 -- Engram has written, with a content hash so verify_context() can check
@@ -231,41 +253,8 @@ CREATE INDEX IF NOT EXISTS idx_annotation_user_target ON annotation_user(target_
 CREATE INDEX IF NOT EXISTS idx_annotation_user_key    ON annotation_user(key);
 
 -- ---------------------------------------------------------------------------
--- Vector tables (sqlite-vec). Created lazily by db.py because they require
--- the extension to be loaded; this file documents the intended shape.
---
---   CREATE VIRTUAL TABLE vec_file_chunks USING vec0(
---       chunk_id TEXT PRIMARY KEY,
---       embedding FLOAT[384]
---   );
---
---   CREATE VIRTUAL TABLE vec_memory USING vec0(
---       memory_id TEXT PRIMARY KEY,
---       embedding FLOAT[384]
---   );
---
--- Companion non-vector table for chunk text (vec0 cannot hold text):
-CREATE TABLE IF NOT EXISTS file_chunk (
-    chunk_id       TEXT PRIMARY KEY,
-    file_path      TEXT NOT NULL REFERENCES file(path) ON DELETE CASCADE,
-    chunk_index    INTEGER NOT NULL,
-    content        TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_file_chunk_file ON file_chunk(file_path);
-
--- FTS5 full-text index over file chunks. Lexical search is the primary signal
--- for DevOps content (env var names, image tags, hostnames) — vector search
--- is supplementary, not foundational.
-CREATE VIRTUAL TABLE IF NOT EXISTS fts_file_chunk USING fts5(
-    chunk_id UNINDEXED,
-    file_path UNINDEXED,
-    content,
-    tokenize = 'unicode61'
-);
-
--- ---------------------------------------------------------------------------
--- Schema version. Bump when migrating.
+-- Metadata. The version lives in PRAGMA user_version; schema_meta repeats it
+-- for people reading the file by hand.
 -- ---------------------------------------------------------------------------
 
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -273,5 +262,4 @@ CREATE TABLE IF NOT EXISTS schema_meta (
     value TEXT NOT NULL
 );
 
-INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('schema_version', '2');
 INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('created_at', datetime('now'));

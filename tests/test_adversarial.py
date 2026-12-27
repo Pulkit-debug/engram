@@ -8,8 +8,6 @@ result without raising.
 from __future__ import annotations
 
 import os
-import sqlite3
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -355,13 +353,14 @@ def test_emit_agents_md_readonly_target_does_not_crash(tmp_db, tmp_cfg, tmp_path
     from engram.output.codified import upsert_agents_md
     from engram.graph import FileRow, ProjectRow, upsert_file, upsert_project
 
-    upsert_project(tmp_db, ProjectRow(path="/r", name="r"))
-    upsert_file(tmp_db, FileRow(
-        path="/r/x.tf", project_path="/r", name="x.tf", extension=".tf",
-        size_bytes=10, content_hash="h", modified_at="2026-05-14T00:00:00Z",
-    ))
     target = tmp_path / "ro" / "AGENTS.md"
     target.parent.mkdir()
+    root = str(target.parent)
+    upsert_project(tmp_db, ProjectRow(path=root, name="r"))
+    upsert_file(tmp_db, FileRow(
+        path=f"{root}/x.tf", project_path=root, name="x.tf", extension=".tf",
+        size_bytes=10, content_hash="h", modified_at="2026-05-14T00:00:00Z",
+    ))
     # Make the dir not-writable.
     os.chmod(target.parent, 0o555)
     try:

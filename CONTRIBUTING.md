@@ -1,7 +1,6 @@
 # Contributing to Engram
 
-Thanks for considering Engram. This project ships fast and stays small. Read
-this first so we stay aligned.
+Thanks for considering Engram. It is a small project and means to stay one.
 
 ## Scope
 
@@ -11,7 +10,7 @@ coding agents**. We focus on:
 - Indexing infrastructure-as-code across many repos on one machine
 - Surfacing structural relationships an AI agent would otherwise re-derive
 - Pre-flight blast-radius checks before destructive operations
-- Three output channels: MCP tools, codified context (markdown), infra annotations
+- Ways to get the answers out: hook, CLI, MCP tools, AGENTS.md section, labels
 
 **Out of scope (don't send PRs):**
 
@@ -32,26 +31,34 @@ If your idea doesn't fit, file an issue first — we'd rather discuss before you
 ## Setup
 
 ```bash
-git clone https://github.com/pulkit-verma/engram
+git clone https://github.com/Pulkit-debug/engram
 cd engram
 python3 -m venv .venv
 source .venv/bin/activate     # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
 pytest
+bash tests/full_demo.sh     # every main command against a small example, in a temp directory
 ```
+
+Tests must not touch your own setup: set `ENGRAM_DATA_DIR` when you run Engram by hand.
+`tests/test_scenario_replay.py` is skipped until you run `tests/benchmark_real_repos.sh`, which
+clones six public repos.
+
+Changes to `engram label` need a case in `tests/test_label_safety.py`. It edits people's production
+files: if an edit is not certain, skip the file and say why.
 
 ## Code style
 
 - Python 3.11+. Use type hints. Use `from __future__ import annotations`.
-- Run `ruff check engram/` and `ruff format engram/` before pushing.
-- One-line comments only. No docstring walls. Names carry meaning.
+- Run `ruff check engram tests` before pushing. CI runs the same.
+- Short comments, and only for what the code cannot say.
 - No bare `except: pass`. Catch specific exceptions; log the cause.
 - Tests live in `tests/`. Use pytest. Don't introduce new test frameworks.
 
 ## Pull requests
 
 - Open an issue first for anything larger than a one-file fix.
-- Branch from `main`. One change per PR.
+- Branch from `master`. One change per PR.
 - Include a test that fails without your change.
 - Update [README.md](README.md) or [docs/](docs/) when behaviour changes.
 - Sign your commits if you can (`git commit -s`).
@@ -64,12 +71,11 @@ Open an issue with:
 2. What you expected.
 3. What happened.
 4. Versions (`engram --version`, `python --version`, OS).
-5. The relevant chunk of `engram diagnose` output.
+5. The relevant part of `engram diagnose`. It contains paths from your machine, so read it first.
 
 ## Security
 
-Found a vulnerability? Don't open a public issue. Email pulkit-verma directly
-or use GitHub's "Report a vulnerability" feature on the repo.
+Found a vulnerability? Don't open a public issue. Use GitHub's "Report a vulnerability" feature on the repo.
 
 ## Code of Conduct
 

@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 
-import pytest
 
 from engram.graph import (
     FileRow, ProjectRow, ResourceRow,
@@ -19,7 +18,7 @@ from engram.inference.cloud_attachments import link_cloud_attachments
 
 def _seed_sg(conn, *, group_id: str, name: str):
     upsert_project(conn, ProjectRow(path="", name="cloud"))
-    fp = f"aws://1/us-east-1/sg"
+    fp = "aws://1/us-east-1/sg"
     upsert_file(conn, FileRow(
         path=fp, project_path="", name="sg", extension="",
         size_bytes=0, content_hash=fp,
@@ -35,7 +34,7 @@ def _seed_sg(conn, *, group_id: str, name: str):
 
 
 def _seed_subnet(conn, *, subnet_id: str, name: str):
-    fp = f"aws://1/us-east-1/subnet"
+    fp = "aws://1/us-east-1/subnet"
     upsert_file(conn, FileRow(
         path=fp, project_path="", name="subnet", extension="",
         size_bytes=0, content_hash=fp,

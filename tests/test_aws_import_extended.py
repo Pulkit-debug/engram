@@ -4,7 +4,6 @@ SecretsManager, Route53. Same mock pattern as test_cloud_import.py."""
 from __future__ import annotations
 
 import json
-import sys
 from types import SimpleNamespace
 
 
@@ -34,8 +33,8 @@ def _patch_aws(monkeypatch, responses: dict[tuple[str, ...], dict]):
                 return _mk(json.dumps(v))
         return _mk("{}")
 
-    monkeypatch.setattr("engram.cloud.aws_import.subprocess.run", fake_run)
-    monkeypatch.setattr("engram.cloud.aws_import.shutil.which", lambda x: "/usr/local/bin/aws")
+    monkeypatch.setattr("engram.cloud.common.run_process", fake_run)
+    monkeypatch.setattr("engram.cloud.common.shutil.which", lambda x: "/usr/local/bin/aws")
 
 
 # ---------------------------------------------------------------------------
@@ -175,7 +174,8 @@ def test_import_iam_roles(tmp_db, monkeypatch):
     assert by_name["prod-payments-task-role"]["namespace"] == "global"
     assert by_name["prod-payments-task-role"]["environment"] == "production"
     assert by_name["prod-payments-task-role"]["risk_tier"] == "red"
-    assert by_name["developer-readonly"]["environment"] == "dev"
+    # "developer" is who uses the role, not an environment that is safe to break.
+    assert by_name["developer-readonly"]["environment"] == ""
 
 
 # ---------------------------------------------------------------------------

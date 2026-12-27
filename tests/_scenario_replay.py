@@ -1,19 +1,16 @@
-"""Replay scenario YAMLs against an indexed DB and report pass/fail.
+"""Replay a scenario file against an indexed database.
 
-Each scenario row is a dict like:
+Each scenario is a mapping:
 
-  - name: "destroy_postgres"
-    operation: "kubectl delete deployment"
-    target: "postgres"
-    expected_tier: "orange"          # green|orange|red
-    expected_action: "confirm"        # proceed|confirm|block
-    min_resources: 2                  # optional: at least N resolved
-    max_resources: 0                  # optional: at most N (use 0 for "none")
-    min_dependents: 1                 # optional
-    rationale: "free text"
+  name: destroy_postgres
+  operation: kubectl delete deployment
+  target: postgres             # optional: without it, operation is a whole command
+  expected_action: confirm     # proceed | confirm | block
+  expected_tier: orange        # green | orange | red
+  min_resources: 2             # optional, also max_resources and min_dependents
+  rationale: why this is the right answer
 
-Usage: python tests/_scenario_replay.py <db_path> <scenarios.yaml>
-       exits 0 if all pass, 1 if any fail.
+Usage: python tests/_scenario_replay.py DB SCENARIOS.yaml     (exits 1 if any fail)
 """
 
 from __future__ import annotations
@@ -24,50 +21,49 @@ from pathlib import Path
 
 import yaml
 
-from engram.safety.blast_radius import assess
+from engram.safety.blast_radius import assess, assess_command
+
+
+def problems(conn: sqlite3.Connection, scen: dict) -> list[str]:
+    """What the assessment got wrong, as readable lines. Empty means it passed."""
+    if "target" in scen:
+        got = assess(conn, scen["operation"], scen["target"])
+    else:
+        got = assess_command(conn, scen["operation"])
+        if got is None:
+            return ["not recognised as an infrastructure command"]
+    resources, dependents = len(got.resolved_resources), len(got.dependents)
+    checks = [
+        ("action", got.action, scen["expected_action"], got.action == scen["expected_action"]),
+        ("tier", got.risk_tier, scen["expected_tier"], got.risk_tier == scen["expected_tier"]),
+        ("resources", resources, f">= {scen.get('min_resources')}",
+         resources >= scen.get("min_resources", 0)),
+        ("resources", resources, f"<= {scen.get('max_resources')}",
+         resources <= scen.get("max_resources", resources)),
+        ("dependents", dependents, f">= {scen.get('min_dependents')}",
+         dependents >= scen.get("min_dependents", 0)),
+    ]
+    return [f"{what}: got {is_}, expected {should}" for what, is_, should, ok in checks if not ok]
+
+
+def connect(db: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(db)
+    conn.row_factory = sqlite3.Row
+    return conn
 
 
 def main() -> int:
-    db_path = sys.argv[1]
-    scenarios_path = Path(sys.argv[2])
-    scenarios = yaml.safe_load(scenarios_path.read_text(encoding="utf-8"))
-
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-
-    passed, failed = 0, 0
+    conn = connect(Path(sys.argv[1]))
+    scenarios = yaml.safe_load(Path(sys.argv[2]).read_text(encoding="utf-8"))
+    failed = 0
     for scen in scenarios:
-        name = scen["name"]
-        result = assess(conn, scen["operation"], scen["target"])
-
-        errors: list[str] = []
-        if "expected_tier" in scen and result.risk_tier != scen["expected_tier"]:
-            errors.append(f"tier {result.risk_tier} != {scen['expected_tier']}")
-        if "expected_action" in scen and result.action != scen["expected_action"]:
-            errors.append(f"action {result.action} != {scen['expected_action']}")
-        if "min_resources" in scen and len(result.resolved_resources) < scen["min_resources"]:
-            errors.append(f"resources {len(result.resolved_resources)} < {scen['min_resources']}")
-        if "max_resources" in scen and len(result.resolved_resources) > scen["max_resources"]:
-            errors.append(f"resources {len(result.resolved_resources)} > {scen['max_resources']}")
-        if "min_dependents" in scen and len(result.dependents) < scen["min_dependents"]:
-            errors.append(f"dependents {len(result.dependents)} < {scen['min_dependents']}")
-
-        if errors:
-            failed += 1
-            print(f"    ✗ {name}")
-            for e in errors:
-                print(f"        {e}")
-            print(f"        got: tier={result.risk_tier}, action={result.action}, "
-                  f"resources={len(result.resolved_resources)}, dependents={len(result.dependents)}")
-        else:
-            passed += 1
-            print(f"    ✓ {name}  (tier={result.risk_tier}, action={result.action}, "
-                  f"resources={len(result.resolved_resources)})")
-
-    total = passed + failed
-    print(f"\n    Score: {passed}/{total} scenarios passed")
-    conn.close()
-    return 0 if failed == 0 else 1
+        wrong = problems(conn, scen)
+        failed += bool(wrong)
+        print(f"  {'FAIL' if wrong else 'ok  '}  {scen['name']}")
+        for line in wrong:
+            print(f"          {line}")
+    print(f"  {len(scenarios) - failed} of {len(scenarios)} scenarios passed")
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

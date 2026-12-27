@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import json
 
 from engram.drift import detect_drift, render_drift
 from engram.graph import (
-    EdgeSpec, EntityRow, FileRow, ProjectRow, ResourceRow,
-    entity_uid, resource_uid,
-    upsert_edge, upsert_entity, upsert_file, upsert_project, upsert_resource,
+    EdgeSpec, FileRow, ProjectRow, ResourceRow,
+    resource_uid,
+    upsert_edge, upsert_file, upsert_project, upsert_resource,
 )
 
 
@@ -26,7 +25,8 @@ def _seed_iac_resource(conn, name: str, kind: str = "tf:aws_db_instance",
     upsert_resource(conn, ResourceRow(
         uid=uid, file_path=file_path, kind=kind, name=name,
         environment=env, risk_tier="red" if env == "production" else "green",
-        properties={"engine": "postgres"},  # NO discovered_from
+        # NO discovered_from; cloud_name is what the Terraform extractor adds.
+        properties={"engine": "postgres", "cloud_name": name},
     ))
     return uid
 
@@ -64,13 +64,14 @@ def test_drift_empty_db(tmp_db):
 
 
 def test_drift_only_iac_no_cloud(tmp_db):
-    """All IaC, no cloud-discovered → IaC counts as stale."""
+    """All IaC, no cloud import → there is nothing to compare, so nothing is stale."""
     _seed_iac_resource(tmp_db, "prod-db", env="production")
     report = detect_drift(tmp_db)
     assert report.untracked_cloud == []
-    # The IaC resource has no matching cloud presence → stale.
-    assert len(report.stale_iac) == 1
-    assert report.stale_iac[0]["name"] == "prod-db"
+    assert report.stale_iac == []
+    assert not report.has_cloud_data
+    assert report.exit_code == 2
+    assert "engram import-cloud" in render_drift(report)
 
 
 # ---------------------------------------------------------------------------
@@ -97,9 +98,9 @@ def test_drift_iac_match_clears_untracked(tmp_db):
     assert report.stale_iac == []
 
 
-def test_drift_value_match_edge_clears_untracked(tmp_db):
-    """If an env-var → cloud-resource edge exists, the cloud resource is
-    considered tracked (someone in source code references it by endpoint)."""
+def test_drift_env_file_reference_is_not_iac(tmp_db):
+    """A .env file that uses a database does not create it: the database is still
+    click-ops. The report says who uses it."""
     cloud_uid = _seed_cloud_resource(tmp_db, "discovered-via-env-var",
                                       env="production")
     # Seed a file + entity + edge to simulate value_match having run.
@@ -117,8 +118,9 @@ def test_drift_value_match_edge_clears_untracked(tmp_db):
         properties={"inferred_from": "value_match"},
     ))
     report = detect_drift(tmp_db)
-    # Cloud resource has an inbound edge from a file → not "untracked".
-    assert report.untracked_cloud == []
+    assert [r["name"] for r in report.untracked_cloud] == ["discovered-via-env-var"]
+    assert report.untracked_cloud[0]["referenced_by"] == ["/repo/.env"]
+    assert "used by /repo/.env" in render_drift(report)
 
 
 # ---------------------------------------------------------------------------

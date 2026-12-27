@@ -1,19 +1,16 @@
-"""Infrastructure annotation — Mode C.
+"""Write what Engram knows about a resource into its source file, and take it out again.
 
-We write `engram.io/*` labels onto Kubernetes manifest files and
-`engram.io/*` tags onto Terraform `tags = { ... }` blocks. The point:
-once these labels exist in the source, ANY AI agent reading the file
-sees Engram's context — without Engram being installed on its side.
+`engram label` adds `engram.io/*` labels to Kubernetes manifests and tags to Terraform
+resources, so that an agent without Engram still sees the environment and risk tier.
 
-Design rules:
-  * Source-file writes only. We never touch live clusters. The agent's
-    existing `kubectl apply` / `terraform apply` flow propagates the
-    annotations to the real cluster.
-  * Default to --dry-run. The user must pass --apply to actually write.
-  * Every annotation logged to the `annotation` table for safe rollback.
-  * The label prefix `engram.io/` is reserved and reversible.
-  * We preserve formatting where possible (we use ruamel-style round-trip
-    only if available; otherwise we string-edit minimally).
+Rules, because these are production files:
+  * Source files only, never a live cluster or cloud account. Dry run by default.
+  * Text is only inserted, never rewritten. Before a file is written, the result must
+    parse to the same data plus our labels, and removing the labels again must give
+    back the original byte for byte. If either fails, the file is skipped.
+  * Nothing is guessed: whatever is skipped is reported with a reason.
+  * `engram unlabel` finds the labels in the files themselves, so it still works after
+    a rename, on a teammate's clone, or once the file has been edited further.
 """
 
 from __future__ import annotations
@@ -23,24 +20,25 @@ import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from types import ModuleType
 
-import yaml
-
-
-ENGRAM_LABEL_PREFIX = "engram.io/"
-ENGRAM_LABEL_KEYS = (
-    "engram.io/environment",
-    "engram.io/risk-tier",
-    "engram.io/blast-radius",
-    "engram.io/managed-by",
-    "engram.io/dependents",
+from engram.crawler import content_hash
+from engram.db import transaction
+from engram.graph import get_user_annotations
+from engram.output import hcl_tags, yaml_labels
+from engram.output.source_edit import (
+    DASH_PREFIX, KEYS, LABEL_PREFIX, OUR_TAGS, CannotEdit, generated_or_template,
+    not_ours_to_edit, read_source, replace_file,
 )
+from engram.output.tf_taggable import is_taggable
+from engram.safety.blast_radius import tier_for_environment
 
+ENGRAM_LABEL_PREFIX = LABEL_PREFIX
+ENGRAM_LABEL_KEYS = tuple(LABEL_PREFIX + k for k in KEYS)
 
-# ---------------------------------------------------------------------------
-# Planning
-# ---------------------------------------------------------------------------
+_BLAST_RADIUS = {"red": "critical", "orange": "elevated", "green": "low"}
+_LEFTOVER = re.compile("|".join(sorted(map(re.escape, OUR_TAGS))))
+
 
 @dataclass
 class AnnotationOp:
@@ -49,12 +47,16 @@ class AnnotationOp:
     target_id: str         # resource uid in graph
     labels: dict[str, str]
     rationale: str = ""
+    identity: tuple[str, ...] = ()  # how the editor finds the resource in the file
+
+    @property
+    def name(self) -> str:
+        return " ".join(p for p in self.identity[:2])
 
 
 @dataclass
 class AnnotationPlan:
     ops: list[AnnotationOp] = field(default_factory=list)
-    # Resources we deliberately skipped, with reason. Surfaced in `engram label`.
     skipped: list[tuple[str, str, str]] = field(default_factory=list)  # (kind, file, reason)
 
     def summary(self) -> dict[str, int]:
@@ -64,20 +66,30 @@ class AnnotationPlan:
         return by_target
 
 
-def _build_labels_for_resource(row: sqlite3.Row, dependent_count: int) -> dict[str, str]:
-    env = (row["environment"] or "").strip()
-    tier = (row["risk_tier"] or "green").strip()
-    blast = "critical" if tier == "red" else ("elevated" if tier == "orange" else "low")
-    out = {
-        "engram.io/managed-by": "engram",
-        "engram.io/risk-tier": tier,
-        "engram.io/blast-radius": blast,
+# ---------------------------------------------------------------------------
+# Planning
+# ---------------------------------------------------------------------------
+
+def _label_value(value: str) -> str:
+    """Fit a value to the strictest rule set (GCP), or "" if it is not a plain value."""
+    if "${" in value or "%{" in value:
+        return ""
+    return re.sub(r"[^a-z0-9_-]+", "-", value.lower())[:63].strip("-_")
+
+
+def _labels_for(kind: str, environment: str, dependents: int) -> dict[str, str]:
+    tier = tier_for_environment(environment)
+    values = {
+        "managed-by": "engram",
+        "environment": environment,
+        "risk-tier": tier,
+        "blast-radius": _BLAST_RADIUS[tier],
     }
-    if env:
-        out["engram.io/environment"] = env
-    if dependent_count:
-        out["engram.io/dependents"] = str(dependent_count)
-    return out
+    if dependents:
+        values["dependents"] = str(dependents)
+    dashed = kind.startswith(("tf:google_", "tf:azurerm_"))
+    prefix = DASH_PREFIX if dashed else LABEL_PREFIX
+    return {prefix + k: v for k, v in values.items()}
 
 
 def plan_annotations(
@@ -86,445 +98,205 @@ def plan_annotations(
     target_kind: str = "all",
     only_red: bool = False,
 ) -> AnnotationPlan:
-    """Build a list of annotation ops to apply.
+    """Decide which resources get which labels. Reads the graph, not the files.
 
     Args:
         target_kind: 'k8s' | 'terraform' | 'all'
-        only_red:    if True, skip green-tier resources
+        only_red:    if True, only label production resources
     """
     plan = AnnotationPlan()
-    kinds: list[str] = []
-    if target_kind in ("k8s", "all"):
-        kinds.append("k8s")
-    if target_kind in ("terraform", "all"):
-        kinds.append("terraform")
-
-    for kind in kinds:
-        if kind == "k8s":
-            rows = conn.execute(
-                """
-                SELECT uid, file_path, kind, name, namespace, environment, risk_tier
-                FROM resource
-                WHERE kind LIKE 'k8s:%'
-                """
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT uid, file_path, kind, name, namespace, environment, risk_tier
-                FROM resource
-                WHERE kind LIKE 'tf:%' AND kind NOT LIKE 'tf:data:%'
-                """
-            ).fetchall()
-
+    wanted = {"k8s": ["k8s:%"], "terraform": ["tf:%"], "all": ["k8s:%", "tf:%"]}[target_kind]
+    for pattern in wanted:
+        rows = conn.execute(
+            "SELECT uid, file_path, kind, name, namespace, environment FROM resource "
+            "WHERE kind LIKE ? AND kind NOT LIKE 'tf:data:%' AND file_path NOT LIKE '%://%' "
+            "ORDER BY file_path, kind, namespace, name, uid", (pattern,),
+        ).fetchall()
         for row in rows:
-            if only_red and row["risk_tier"] != "red":
-                continue
-            # Terraform: check the taggable-resource allowlist before planning.
-            if kind == "terraform":
-                from engram.output.tf_taggable import is_taggable
-                ok, reason = is_taggable(row["kind"])
+            kind = row["kind"]
+            if kind.startswith("tf:"):
+                ok, reason = is_taggable(kind)
                 if not ok:
-                    plan.skipped.append((row["kind"], row["file_path"], reason))
+                    plan.skipped.append((kind, row["file_path"], reason))
                     continue
-            # Count 1-hop dependents for label payload.
-            dep_count = conn.execute(
-                "SELECT count(*) FROM edge WHERE dst_kind='resource' AND dst_id=? AND rel_type='DEPENDS_ON'",
-                (row["uid"],),
+            told = get_user_annotations(conn, row["uid"]).get("environment")
+            env = _label_value(told or row["environment"] or "")
+            if not env:
+                # A "low risk" label on something nobody has classified would be a lie.
+                plan.skipped.append((kind, row["file_path"], "environment unknown"))
+                continue
+            if only_red and tier_for_environment(env) != "red":
+                continue
+            dependents = conn.execute(
+                "SELECT count(*) FROM edge WHERE dst_kind='resource' AND dst_id=? "
+                "AND rel_type='DEPENDS_ON'", (row["uid"],),
             ).fetchone()[0]
-            labels = _build_labels_for_resource(row, dep_count)
+            is_k8s = kind.startswith("k8s:")
             plan.ops.append(AnnotationOp(
-                target_kind=kind,
+                target_kind="k8s" if is_k8s else "terraform",
                 target_path=row["file_path"],
                 target_id=row["uid"],
-                labels=labels,
-                rationale=f"{row['kind']} {row['name']} "
-                          f"({row['environment'] or 'env unknown'}, tier={row['risk_tier']})",
+                labels=_labels_for(kind, env, dependents),
+                rationale=f"{kind} {row['name']} ({env}, tier={tier_for_environment(env)})",
+                identity=(kind[4:], row["name"], row["namespace"]) if is_k8s
+                else (kind[3:], row["name"]),
             ))
     return plan
 
 
 # ---------------------------------------------------------------------------
-# Apply (idempotent edits to source files)
+# Label
 # ---------------------------------------------------------------------------
 
 def apply_plan(
     conn: sqlite3.Connection, plan: AnnotationPlan, *, dry_run: bool = True,
 ) -> dict:
-    """Execute the plan (or simulate it if dry_run).
+    """Execute the plan. A dry run makes every check and stops before the write.
 
-    Returns a dict: { 'files_changed': [...], 'noop': [...], 'errors': [...] }.
+    Returns {dry_run, labelled: count, changed: [path], noop: [path], errors: [(path, why)],
+    skipped: [(path, resource, why)], diffs: {path: (before, after)}}.
     """
-    changed: list[str] = []
-    noop: list[str] = []
-    errors: list[tuple[str, str]] = []
-
-    # Group ops by file so we open/save once per file.
+    result = _new_result(dry_run)
     by_file: dict[str, list[AnnotationOp]] = {}
     for op in plan.ops:
         by_file.setdefault(op.target_path, []).append(op)
 
+    for path, ops in by_file.items():
+        try:
+            before, after, refused = _labelled(conn, path, ops)
+            for ident, why in refused.items():
+                result["skipped"].append((path, " ".join(ident[:2]), why))
+            done = [op for op in ops if op.identity not in refused]
+            if after == before:
+                if done:
+                    result["noop"].append(path)
+                continue
+            if not dry_run:
+                replace_file(Path(path), before.encode(), after.encode())
+        except CannotEdit as exc:
+            result["skipped"].append((path, "", str(exc)))
+            continue
+        except OSError as exc:
+            result["errors"].append((path, f"{exc.strerror or exc}"))
+            continue
+        result["changed"].append(path)
+        result["labelled"] += len(done)
+        result["diffs"][path] = (before, after)
+        if not dry_run:
+            with transaction(conn):
+                _note_new_content(conn, path, after)
+                for op in done:
+                    _record(conn, op)
+    return result
+
+
+def _new_result(dry_run: bool) -> dict:
+    return {"dry_run": dry_run, "labelled": 0, "changed": [], "noop": [], "errors": [],
+            "skipped": [], "diffs": {}}
+
+
+def _editor(path: str) -> ModuleType:
+    return hcl_tags if path.endswith((".tf", ".tofu")) else yaml_labels
+
+
+def _labelled(
+    conn: sqlite3.Connection, path: str, ops: list[AnnotationOp],
+) -> tuple[str, str, dict[tuple[str, ...], str]]:
+    """Return (text now, text with labels, {resource: why it was left out})."""
+    fp = Path(path)
+    if not fp.exists():
+        raise CannotEdit("the file is gone; run `engram index` again")
+    if why := not_ours_to_edit(fp):
+        raise CannotEdit(why)
+    raw, text = read_source(fp)
+    if why := generated_or_template(text):
+        raise CannotEdit(why)
+    row = conn.execute("SELECT content_hash FROM file WHERE path = ?", (path,)).fetchone()
+    if not row or row["content_hash"] != content_hash(raw, fp):
+        raise CannotEdit("changed since it was indexed; run `engram index` again")
+
+    editor = _editor(path)
+    bare = editor.strip(text)
+    wanted = {op.identity: op.labels for op in ops}
+    after, refused = editor.insert(bare, wanted)
+    applied = {k: v for k, v in wanted.items() if k not in refused}
+    editor.check(bare, after, applied)
+    if editor.strip(after) != bare:
+        raise CannotEdit("the labels could not be removed again exactly")
+    return text, after, refused
+
+
+def _note_new_content(conn: sqlite3.Connection, path: str, text: str) -> None:
+    """Our own edit must not count as "changed since it was indexed"."""
+    raw = text.encode()
+    conn.execute("UPDATE file SET content_hash = ?, size_bytes = ? WHERE path = ?",
+                 (content_hash(raw, Path(path)), len(raw), path))
+
+
+def _record(conn: sqlite3.Connection, op: AnnotationOp) -> None:
+    conn.execute("DELETE FROM annotation WHERE target_kind = ? AND target_id = ?",
+                 (op.target_kind, op.target_id))
     now = datetime.now(timezone.utc).isoformat()
-
-    for fp_str, ops in by_file.items():
-        fp = Path(fp_str)
-        if not fp.exists():
-            errors.append((fp_str, "file no longer exists"))
-            continue
-        try:
-            content = fp.read_text(encoding="utf-8", errors="replace")
-        except OSError as exc:
-            errors.append((fp_str, f"read: {exc}"))
-            continue
-
-        if ops[0].target_kind == "k8s":
-            new_content, file_changed = _apply_k8s_labels(content, ops)
-        else:
-            new_content, file_changed = _apply_terraform_tags(content, ops)
-
-        if not file_changed:
-            noop.append(fp_str)
-            continue
-
-        changed.append(fp_str)
-        if dry_run:
-            continue
-
-        try:
-            fp.write_text(new_content, encoding="utf-8")
-        except OSError as exc:
-            errors.append((fp_str, f"write: {exc}"))
-            continue
-
-        # Log to annotation table for safe rollback.
-        for op in ops:
-            for k, v in op.labels.items():
-                conn.execute(
-                    """
-                    INSERT INTO annotation(target_kind, target_id, label_key, label_value, applied_at)
-                    VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(target_kind, target_id, label_key) DO UPDATE SET
-                        label_value=excluded.label_value,
-                        applied_at=excluded.applied_at
-                    """,
-                    (op.target_kind, op.target_id, k, v, now),
-                )
-
-    return {
-        "dry_run": dry_run,
-        "changed": changed,
-        "noop": noop,
-        "errors": errors,
-    }
-
-
-# ---------------------------------------------------------------------------
-# Kubernetes: insert labels into metadata.labels
-# ---------------------------------------------------------------------------
-
-_LABELS_KEY_RE = re.compile(r'^(\s+)labels\s*:\s*$', re.MULTILINE)
-
-
-def _apply_k8s_labels(content: str, ops: list[AnnotationOp]) -> tuple[str, bool]:
-    """Insert engram.io/* labels into each K8s document's metadata.labels.
-
-    We do this string-style to preserve existing formatting (yaml.dump would
-    reorder keys and strip comments). For each YAML document, we:
-      1. Locate `metadata:` and within it `labels:`.
-      2. If `labels:` exists, append new keys under it.
-      3. If not, insert `labels:` under `metadata:`.
-    Idempotency: existing engram.io/* keys are replaced, not duplicated.
-    """
-    # Combine all ops into a single label dict — multiple ops for the same file
-    # would be unusual (one per K8s doc); we conservatively union them.
-    labels: dict[str, str] = {}
-    for op in ops:
-        labels.update(op.labels)
-    if not labels:
-        return content, False
-
-    # Split into docs.
-    docs = list(yaml.safe_load_all(content))
-    raw_docs = content.split("\n---\n") if "\n---\n" in content else [content]
-    if len(docs) != len(raw_docs):
-        # Mismatch — fall back to single-document handling on the whole text.
-        raw_docs = [content]
-        docs = [yaml.safe_load(content)]
-
-    new_docs: list[str] = []
-    changed = False
-    for raw, doc in zip(raw_docs, docs):
-        if not isinstance(doc, dict) or "metadata" not in doc:
-            new_docs.append(raw)
-            continue
-        new_raw, doc_changed = _inject_k8s_labels(raw, labels)
-        new_docs.append(new_raw)
-        changed = changed or doc_changed
-
-    sep = "\n---\n" if "\n---\n" in content else "\n"
-    return sep.join(new_docs), changed
-
-
-def _inject_k8s_labels(text: str, labels: dict[str, str]) -> tuple[str, bool]:
-    """Inject `engram.io/*: <value>` lines under metadata.labels in one doc."""
-    md_match = re.search(r'^metadata\s*:\s*$', text, re.MULTILINE)
-    if not md_match:
-        return text, False
-    md_start = md_match.end()
-    # Find indentation of children of metadata: by scanning the next non-blank line.
-    rest = text[md_start:]
-    indent_match = re.search(r'\n([ \t]+)\S', rest)
-    if not indent_match:
-        return text, False
-    child_indent = indent_match.group(1)
-
-    # Find labels: under metadata at child_indent.
-    labels_re = re.compile(
-        r'^' + re.escape(child_indent) + r'labels\s*:\s*$',
-        re.MULTILINE,
+    conn.executemany(
+        "INSERT INTO annotation(target_kind, target_id, label_key, label_value, applied_at) "
+        "VALUES (?, ?, ?, ?, ?)",
+        [(op.target_kind, op.target_id, k, v, now) for k, v in op.labels.items()],
     )
-    lm = labels_re.search(text, md_start)
-    if lm:
-        # Insert under existing labels block.
-        label_indent = child_indent + "  "
-        insertion_pos = lm.end()
-        # Skip past existing labels lines.
-        cursor = insertion_pos
-        existing_engram_keys: dict[str, tuple[int, int]] = {}
-        while True:
-            nl = text.find("\n", cursor)
-            if nl == -1:
-                break
-            line_start = cursor + 1 if text[cursor] == "\n" else cursor
-            next_line = text[nl + 1: text.find("\n", nl + 1) if text.find("\n", nl + 1) != -1 else len(text)]
-            # Stop when indentation breaks.
-            if next_line and not next_line.startswith(label_indent) and not next_line.startswith(child_indent + " "):
-                # No longer under labels
-                break
-            line_end = text.find("\n", nl + 1)
-            if line_end == -1:
-                line_end = len(text)
-            line_text = text[nl + 1:line_end]
-            if line_text.strip().startswith("engram.io/"):
-                # Track range so we can replace.
-                key_match = re.match(r'\s*(engram\.io/[\w.-]+)\s*:', line_text)
-                if key_match:
-                    existing_engram_keys[key_match.group(1)] = (nl + 1, line_end)
-            if not line_text.startswith(label_indent):
-                break
-            cursor = line_end
-
-        # Replace existing engram keys.
-        new_text = text
-        offset = 0
-        for k in sorted(existing_engram_keys.keys()):
-            ls, le = existing_engram_keys[k]
-            ls += offset
-            le += offset
-            new_line = f'{label_indent}{k}: "{labels.get(k, "")}"' if k in labels else None
-            if new_line is None:
-                continue
-            old_line = new_text[ls:le]
-            new_text = new_text[:ls] + new_line + new_text[le:]
-            offset += len(new_line) - len(old_line)
-
-        # Append new engram keys that didn't exist.
-        to_append = [
-            f'{label_indent}{k}: "{v}"' for k, v in sorted(labels.items())
-            if k not in existing_engram_keys
-        ]
-        if to_append:
-            append_at = lm.end() + offset
-            # Insert AFTER the last existing label line. Walk forward to find it.
-            scan = append_at
-            while scan < len(new_text):
-                nl = new_text.find("\n", scan + 1)
-                if nl == -1:
-                    nl = len(new_text)
-                line = new_text[scan + 1:nl]
-                if not line.startswith(label_indent):
-                    break
-                scan = nl
-            insertion = "\n" + "\n".join(to_append)
-            new_text = new_text[:scan] + insertion + new_text[scan:]
-        return new_text, True
-
-    # No labels: block — insert one right after metadata:.
-    eol = text.find("\n", md_start)
-    if eol == -1:
-        eol = len(text)
-    label_indent = child_indent + "  "
-    new_block = (
-        "\n" + child_indent + "labels:\n"
-        + "\n".join(f'{label_indent}{k}: "{v}"' for k, v in sorted(labels.items()))
-    )
-    return text[:eol] + new_block + text[eol:], True
 
 
 # ---------------------------------------------------------------------------
-# Terraform: insert tags into the tags = {} block
-# ---------------------------------------------------------------------------
-
-_TF_RESOURCE_RE = re.compile(
-    r'^(resource\s+"([^"]+)"\s+"([^"]+)"\s*\{)',
-    re.MULTILINE,
-)
-_TF_TAGS_RE = re.compile(r'(tags\s*=\s*\{)([^}]*)(\})', re.DOTALL)
-
-
-def _apply_terraform_tags(content: str, ops: list[AnnotationOp]) -> tuple[str, bool]:
-    """For each `resource "type" "name" {}` mentioned in ops, inject engram tags.
-
-    Idempotent: replaces existing engram.io/* tags rather than appending.
-    """
-    by_name: dict[str, dict[str, str]] = {}
-    for op in ops:
-        # The resource name was hashed into the uid; the simplest path is to
-        # rely on the resource row passed via plan_annotations -> here. But ops
-        # only have uid/target_id, not name. We re-query the file's content and
-        # match against ALL resources defined here.
-        pass
-
-    # Strategy: walk every `resource "x" "y" {}` block in the file. For any
-    # resource that maps to one of our ops' UIDs (we re-derive uid from the
-    # block), inject the engram tags.
-    from engram.graph import resource_uid
-
-    file_path = ops[0].target_path
-    op_by_uid = {op.target_id: op for op in ops}
-
-    changed = False
-    out: list[str] = []
-    cursor = 0
-    for m in _TF_RESOURCE_RE.finditer(content):
-        tf_type, tf_name = m.group(2), m.group(3)
-        block_start = m.end()
-        block_body = _extract_balanced(content, block_start)
-        if block_body is None:
-            continue
-        block_end = block_start + len(block_body) + 1  # +1 for the closing brace
-
-        # Re-derive uid: (kind, name, namespace="", file_path)
-        derived = resource_uid(f"tf:{tf_type}", tf_name, "", file_path)
-        if derived not in op_by_uid:
-            continue
-        op = op_by_uid[derived]
-
-        out.append(content[cursor:block_start])
-        new_body, body_changed = _inject_tf_tags(block_body, op.labels)
-        out.append(new_body)
-        cursor = block_end - 1  # land on the closing }
-        changed = changed or body_changed
-    out.append(content[cursor:])
-    return "".join(out) if changed else content, changed
-
-
-def _extract_balanced(s: str, start: int) -> str | None:
-    """Same as terraform_ext._extract_balanced_body — local copy to avoid import."""
-    depth = 1
-    i = start
-    in_str: str | None = None
-    while i < len(s):
-        ch = s[i]
-        if in_str:
-            if ch == "\\" and i + 1 < len(s):
-                i += 2
-                continue
-            if ch == in_str:
-                in_str = None
-            i += 1
-            continue
-        if ch == '"':
-            in_str = ch
-            i += 1
-            continue
-        if ch == "#" or (ch == "/" and i + 1 < len(s) and s[i + 1] == "/"):
-            nl = s.find("\n", i)
-            i = len(s) if nl == -1 else nl + 1
-            continue
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return s[start:i]
-        i += 1
-    return None
-
-
-def _inject_tf_tags(block_body: str, labels: dict[str, str]) -> tuple[str, bool]:
-    """Insert engram.io/* tags into the body of a Terraform resource block."""
-    tag_match = _TF_TAGS_RE.search(block_body)
-    if tag_match:
-        tag_body = tag_match.group(2)
-        # Strip existing engram.io/* tags.
-        stripped = re.sub(
-            r'^\s*"engram\.io/[\w.-]+"\s*=\s*"[^"]*"\s*,?\s*$', "",
-            tag_body, flags=re.MULTILINE,
-        )
-        stripped = stripped.rstrip()
-        new_tags = "\n".join(f'    "{k}" = "{v}"' for k, v in sorted(labels.items()))
-        merged = stripped + ("\n" if stripped else "") + new_tags + "\n  "
-        new_block = (
-            block_body[:tag_match.start()]
-            + tag_match.group(1) + merged + tag_match.group(3)
-            + block_body[tag_match.end():]
-        )
-        return new_block, True
-
-    # No tags block — append one before the closing brace.
-    new_tags = "\n  tags = {\n" + "\n".join(
-        f'    "{k}" = "{v}"' for k, v in sorted(labels.items())
-    ) + "\n  }\n"
-    return block_body.rstrip() + new_tags, True
-
-
-# ---------------------------------------------------------------------------
-# Unlabel — full removal of engram.io/* from source files.
+# Unlabel
 # ---------------------------------------------------------------------------
 
 def unlabel_all(conn: sqlite3.Connection, *, dry_run: bool = True) -> dict:
-    """Remove every engram.io/* label/tag from every source file Engram has
-    touched. Uses the `annotation` table as the source of truth.
-    """
+    """Remove the engram labels from every indexed file. Same result shape as apply_plan."""
+    result = _new_result(dry_run)
     rows = conn.execute(
-        "SELECT DISTINCT target_kind, target_id FROM annotation"
+        "SELECT r.file_path AS path, max(a.id IS NOT NULL) AS recorded FROM resource r "
+        "LEFT JOIN annotation a ON a.target_id = r.uid "
+        "WHERE (r.kind LIKE 'k8s:%' OR r.kind LIKE 'tf:%') AND r.file_path NOT LIKE '%://%' "
+        "GROUP BY r.file_path ORDER BY r.file_path"
     ).fetchall()
-    if not rows:
-        return {"dry_run": dry_run, "changed": [], "noop": [], "errors": []}
 
-    # Group by file via resource table.
-    by_file: dict[str, list[tuple[str, str]]] = {}
-    for r in rows:
-        res_row = conn.execute(
-            "SELECT file_path FROM resource WHERE uid = ?", (r["target_id"],),
-        ).fetchone()
-        if not res_row:
-            continue
-        by_file.setdefault(res_row["file_path"], []).append((r["target_kind"], r["target_id"]))
-
-    changed: list[str] = []
-    noop: list[str] = []
-    errors: list[tuple[str, str]] = []
-    for fp_str, _entries in by_file.items():
-        fp = Path(fp_str)
+    for row in rows:
+        path, fp = row["path"], Path(row["path"])
         if not fp.exists():
-            errors.append((fp_str, "no longer exists"))
+            if row["recorded"]:
+                result["errors"].append((path, "no longer exists"))
             continue
-        text = fp.read_text(encoding="utf-8", errors="replace")
-        # Strip all engram.io/* lines (works for both YAML and HCL formats).
-        new_text = re.sub(
-            r'^[ \t]*"?engram\.io/[\w.-]+"?\s*[:=]\s*"[^"]*"\s*,?\s*\n', "",
-            text, flags=re.MULTILINE,
-        )
-        if new_text == text:
-            noop.append(fp_str)
-            continue
-        changed.append(fp_str)
-        if not dry_run:
-            fp.write_text(new_text, encoding="utf-8")
+        try:
+            if not fp.is_symlink() and b"engram" not in fp.read_bytes():
+                if row["recorded"]:
+                    result["noop"].append(path)
+                continue
+            if fp.is_symlink():
+                continue
+            raw, before = read_source(fp)
+            editor = _editor(path)
+            after = editor.strip(before)
+            editor.check(before, after, {})
+            if after != before:
+                if not dry_run:
+                    replace_file(fp, raw, after.encode())
+                    _note_new_content(conn, path, after)
+                result["changed"].append(path)
+                result["diffs"][path] = (before, after)
+            elif row["recorded"]:
+                result["noop"].append(path)
+            if left := _LEFTOVER.search(after):
+                line = after.count("\n", 0, left.start()) + 1
+                result["skipped"].append(
+                    (path, "", f"line {line} has `{left[0]}` where engram does not put it; "
+                     "remove it by hand"))
+        except CannotEdit as exc:
+            result["skipped"].append((path, "", str(exc)))
+        except OSError as exc:
+            result["errors"].append((path, f"{exc.strerror or exc}"))
 
     if not dry_run:
-        conn.execute("DELETE FROM annotation")
-
-    return {"dry_run": dry_run, "changed": changed, "noop": noop, "errors": errors}
+        kept = [p for p, *_ in result["errors"] + result["skipped"]]
+        marks = ",".join("?" * len(kept))
+        conn.execute(
+            f"DELETE FROM annotation WHERE target_id NOT IN "
+            f"(SELECT uid FROM resource WHERE file_path IN ({marks}))", kept)
+    return result

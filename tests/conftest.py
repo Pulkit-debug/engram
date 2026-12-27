@@ -2,21 +2,32 @@
 
 from __future__ import annotations
 
-import os
+import itertools
 import sqlite3
-from pathlib import Path
 
 import pytest
 
+import engram.config
 from engram.config import Config
 from engram.db import open_db
+
+
+_number = itertools.count()
+
+
+@pytest.fixture(autouse=True)
+def _not_the_real_settings(tmp_path_factory, monkeypatch):
+    """No test may read or write the ~/.engram of whoever runs the suite."""
+    home = tmp_path_factory.getbasetemp() / f"engram-home-{next(_number)}"
+    monkeypatch.setattr(engram.config, "_USER_CONFIG_DIR", home)
+    monkeypatch.setattr(engram.config, "_USER_CONFIG_FILE", home / "config.yaml")
 
 
 @pytest.fixture()
 def tmp_db(tmp_path) -> sqlite3.Connection:
     """A throw-away SQLite DB initialised with the engram schema."""
     cfg = Config(data_dir=tmp_path / "data", log_dir=tmp_path / "logs",
-                 watch_paths=[], embeddings_enabled=False)
+                 watch_paths=[])
     cfg.ensure_dirs()
     conn = open_db(cfg)
     yield conn
@@ -26,7 +37,7 @@ def tmp_db(tmp_path) -> sqlite3.Connection:
 @pytest.fixture()
 def tmp_cfg(tmp_path) -> Config:
     cfg = Config(data_dir=tmp_path / "data", log_dir=tmp_path / "logs",
-                 watch_paths=[], embeddings_enabled=False)
+                 watch_paths=[])
     cfg.ensure_dirs()
     return cfg
 

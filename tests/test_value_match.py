@@ -240,7 +240,7 @@ def test_blast_radius_sees_inferred_dependents(tmp_db):
     from engram.safety.blast_radius import assess
 
     _seed_file_and_project(tmp_db, file_path="/repo/payments/.env")
-    rds_uid = _seed_rds(
+    _seed_rds(
         tmp_db,
         name="payments-prod-db",
         endpoint="payments-prod-db.cluster-x.us-east-1.rds.amazonaws.com",

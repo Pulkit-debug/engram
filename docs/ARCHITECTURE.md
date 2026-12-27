@@ -1,158 +1,94 @@
-# Engram architecture
+# Architecture
 
-Engram is intentionally small: ~3,200 lines of Python organised around one
-SQLite database with three output channels.
+Engram reads infrastructure files, stores what it finds in one SQLite file, and answers
+questions about it. There is no server, no account and no model involved.
 
 ```mermaid
 flowchart LR
-    classDef storage  fill:#cfe2ff,stroke:#5b8cdb,color:#000
-    classDef extract  fill:#fff3cd,stroke:#caa84a,color:#000
-    classDef output   fill:#d1e7dd,stroke:#3da57a,color:#000
-    classDef safety   fill:#ffd5d5,stroke:#c0392b,color:#000
-
-    subgraph INPUT["Your filesystem"]
-        FS[Repos, Dockerfiles, K8s YAML, Terraform, Helm, Jenkinsfile, .env, ...]
-    end
-
-    CRAWLER[crawler.py<br/>walk + hash-skip<br/>+ env-ref post-pass]
-    REGISTRY[extractors/<br/>21 file types,<br/>11 extractors]
-    DB[(SQLite + sqlite-vec<br/>~/.engram/data/engram.db<br/>Files / Resources / Entities /<br/>Edges / Services / Memory)]
-
-    SAFETY[safety/blast_radius.py<br/>tier + dependents +<br/>incidents]
-
-    MCP[mcp_server.py<br/>10 tools over stdio]
-    CODIFIED[output/codified.py<br/>AGENTS.md / CLAUDE.md<br/>HMAC-signed]
-    ANNOTATE[output/annotate.py<br/>engram.io/* labels on<br/>K8s + tf source files]
-
-    AGENT1[Claude Code]
-    AGENT2[Cursor]
-    AGENT3[Cline / Codex / any MCP]
-    AGENT4[Any agent that<br/>reads kubectl/terraform]
-
-    FS --> CRAWLER --> REGISTRY --> DB
-    DB --> SAFETY
-    DB --> MCP --> AGENT1
-    MCP --> AGENT2
-    MCP --> AGENT3
-    DB --> CODIFIED --> AGENT1
-    CODIFIED --> AGENT2
-    DB --> ANNOTATE --> FS
-    FS --> AGENT4
-
-    class DB storage
-    class CRAWLER,REGISTRY extract
-    class MCP,CODIFIED,ANNOTATE output
-    class SAFETY safety
+    FILES[Your repos] --> CRAWLER[crawler + extractors]
+    CLI[aws / gcloud / az / kubectl<br/>optional imports] --> DB
+    CRAWLER --> LINKER[linker] --> DB[(SQLite)]
+    DB --> ASSESS[assess]
+    ASSESS --> HOOK[Agent hook]
+    ASSESS --> MCP[MCP server]
+    ASSESS --> SHELL[engram assess]
+    DB --> MCP
+    DB --> MD[AGENTS.md section]
+    DB --> LABELS[labels in source files]
 ```
 
-## Components
+## From files to graph
 
-### Crawler — `engram/crawler.py`
-Walks configured paths, runs the right extractor per file, content-hashes
-each file for skip-on-re-run, and does a post-pass to link `env_var` defs to
-`env_ref` consumers across files. Skips dotdirs and binary files by default.
+1. **Crawler** (`crawler.py`) walks the directories you name, skips dot-directories,
+   `node_modules` and similar, and reads only files whose content changed since last time.
+2. **Extractors** (`extractors/`) turn one file into resources (a Deployment, a database),
+   entities (an environment variable, a function) and references. They are ordinary parsers.
+   [What each format yields](HOW_IT_UNDERSTANDS_TYPES.md).
+3. **Linker** (`linker.py`) works out everything that crosses files: which ConfigMap a
+   Deployment means, which environment a module ends up in. Names are matched by kind and
+   within a scope (one Terraform directory, one chart, one repository and namespace), so two
+   repos are not joined because both have a ConfigMap called `config`.
 
-### Extractors — `engram/extractors/`
-Eleven concrete extractors covering 21 file types. Each emits three kinds
-of output:
+Credentials are redacted before anything is stored (`redact.py`). Hosts and plain settings
+are kept, because they show which service talks to which database.
 
-- **Resources** — structural units of infrastructure (k8s:Deployment,
-  tf:aws_db_instance, docker:image, helm:chart, jenkins:stage, …).
-- **Entities** — code-level units (function, class, env_var, env_ref,
-  package, port, …).
-- **Edges** — typed relationships (DEPENDS_ON, USES, MOUNTS, USES_ENV,
-  BELONGS_TO, …).
+## How a command is assessed
 
-All deterministic. No LLM in the extraction path. Python uses the stdlib
-`ast`; JS/TS uses tree-sitter (with a regex fallback); Terraform uses a
-hand-rolled HCL parser; YAML uses PyYAML with first-class K8s detection;
-the rest are line-based.
+`engram assess`, the `blast_radius` MCP tool and the hook all use
+`safety/blast_radius.py`:
 
-### Storage — `engram/db.py`, `engram/schema.sql`
-One SQLite file at `~/.engram/data/engram.db`. WAL mode so CLI and MCP
-server can read concurrently. `sqlite-vec` is loaded for the optional
-vector tables (`vec_file_chunks`, `vec_memory`). FTS5 powers lexical
-search — which works well for DevOps content (env var names, image refs,
-hostnames) where embeddings often add noise.
+1. Take the shell command apart, including `cd x && ...`, `sudo`, `bash -c "..."` and
+   heredocs, and find the infrastructure commands in it.
+2. Classify each as destructive, mutating or read-only from that tool's own syntax.
+3. Find the target in the graph: by name, address, ARN or path. `terraform destroy`
+   without a target means the directory it runs in.
+4. Determine the environment, from the most to the least specific sign: what you set with
+   `engram annotate`, tags, namespace, name, directory.
+5. Decide:
 
-### Safety — `engram/safety/blast_radius.py`
-The killer primitive. Given `(operation, target)`:
-1. Classify the operation (`destructive` / `mutating` / `read` / `unknown`)
-   by verb extraction.
-2. Resolve the target → cross-format resource set.
-3. Infer environment (`production` / `staging` / `dev`) from resource
-   labels, namespace, or path segments.
-4. Walk 1-hop in-edges to find dependents.
-5. Query the memory table for matching incidents / runbooks.
-6. Combine into a tier (`green` / `orange` / `red`) and a recommended
-   action (`proceed` / `confirm` / `block`).
-
-This is the function `engram assess` and the MCP `blast_radius` tool both
-call. Always read-only; never executes anything.
-
-### Three output channels
-
-**Channel A — MCP server (`engram/mcp_server.py`).** Ten stdio tools:
-`blast_radius`, `infra_context`, `trace_env_var`, `dependents_of`,
-`infra_diff`, `service_map`, `verify_context`, `remember`, `recall`,
-`forget`. Implementations live in `engram/mcp_tools/` and `engram/safety/`
-so they can be unit-tested without booting the MCP server.
-
-**Channel B — Codified context (`engram/output/codified.py`).** Writes a
-generator-managed markdown section into `AGENTS.md` / `CLAUDE.md` /
-`INFRA.md`. The section is HMAC-signed; any human content outside the
-markers is preserved byte-for-byte. `engram check-drift` detects when the
-on-disk section no longer matches the current graph. Works *without* MCP —
-useful for air-gapped or locked-down environments where you can't install
-an MCP server.
-
-**Channel C — Infrastructure annotation (`engram/output/annotate.py`).**
-Writes `engram.io/*` labels into K8s manifest `metadata.labels` and
-`engram.io/*` tags into Terraform `tags = { … }` blocks. Idempotent.
-Every applied annotation is logged to the `annotation` table for safe
-rollback via `engram unlabel`. A Terraform allowlist (`output/tf_taggable.py`)
-prevents tagging resources that don't support tags — which would otherwise
-break `terraform plan`.
-
-## Why three channels?
-
-Different deployment contexts have different constraints:
-
-| Context | MCP works? | Markdown works? | Labels work? |
+| | production | staging or unknown | dev |
 |---|---|---|---|
-| Claude Code / Cursor power user | ✅ best |   ✅ fine     | ✅ optional |
-| MDM-locked corporate laptop | ❌ install blocked | ✅ |   ✅       |
-| Air-gapped / FedRAMP / ITAR | ❌ no fetch | ✅ |   ✅       |
-| Agent that has never heard of Engram | ❌ | ❌ |   ✅       |
+| destructive | **block** | confirm | confirm |
+| changing | confirm | staging: confirm, unknown: proceed | proceed |
+| read-only | proceed | proceed | proceed |
 
-Channel C in particular is the asymmetric leverage: once labels exist in
-the source, *any* agent calling `kubectl describe pod` or `terraform show`
-sees Engram's context inline, no installation required on the agent side.
+Only production blocks. The number of dependents is reported and never changes the answer.
+Note the "unknown: proceed": if nothing marks a resource as production, `terraform apply` on it
+is not stopped. Without an index the answer rests on names and paths, and says so.
 
-## Schema highlights
+`engram assess` exits with 0 for proceed, 3 for confirm and 4 for block.
 
-The 12-table SQLite schema is in `engram/schema.sql`. The two design
-choices that matter most:
+## Ways out
 
-1. **`risk_tier` is a first-class column** on both `file` and `resource`,
-   not a derived view. The blast-radius primitive has to be cheap to
-   call (per-tool-call hot-path); we don't recompute tiers at query time.
+| | What it does | Needs |
+|---|---|---|
+| **Hook** | Checks each shell command Claude Code, Codex, Copilot CLI or Cursor is about to run: allows it, asks you, or refuses it | `engram hook-install` |
+| **MCP server** | Ten tools an agent can call. The agent decides whether to call them | `engram mcp install` |
+| **AGENTS.md section** | A short summary for agents without MCP. Only the text between the two engram markers is written | `engram emit-agents-md` |
+| **Labels** | `engram.io/*` labels in Kubernetes manifests and Terraform tags | `engram label --apply` |
 
-2. **`edge` is a single typed table** rather than a separate table per
-   relationship. The `rel_type` column discriminates. This keeps the
-   schema small and lets future relationship types land without
-   migrations.
+The hook is a guard rail, not a sandbox. It sees commands, not effects: a Python script or
+another MCP server gets past it. Delete calls made with `curl` always get a question, never a
+block, because an id in a URL does not say what it is. Limit credentials and
+turn on deletion protection as well.
 
-Every common column has an explicit index. No reliance on the optimizer.
+**AGENTS.md.** Each section's HMAC is kept in the local database, with a random key from
+`~/.engram/data/signing.key`. `emit-agents-md` refuses to overwrite a section someone edited,
+and the `verify_context` tool reports it. This detects edits; it does not protect against
+someone who can read your data directory, and nothing checks the file automatically.
 
-## What this isn't
+**Labels.** This is the only feature that edits your source files.
+[How that is kept safe, and how it was tested](REAL_WORLD_VALIDATION.md).
 
-- Not a code-search tool. Use `code-graph-mcp` or `CodeGraphContext`
-  for source code analysis.
-- Not a general-purpose memory layer. Use Mem0, Zep, or Letta.
-- Not an action server. Use Terraform-MCP, Kubernetes-MCP, or
-  Azure-DevOps-MCP to *do* things. Engram tells those servers what
-  they're about to touch.
+## Storage
 
-Engram is the **context and safety gate** between the agent and the
-action layer.
+`~/.engram/data/engram.db`, or `$ENGRAM_DATA_DIR/engram.db`. The schema is in
+`engram/schema.sql`. The database runs in WAL mode, so the hook can read while an index run
+writes. To back it up use `sqlite3 engram.db ".backup copy.db"`; a plain `cp` can miss recent
+writes. Everything except your memories and annotations can be rebuilt with `engram index`.
+
+## Network
+
+The package contains no network code. `import-cloud` and `import-cluster` run your own `aws`,
+`gcloud`, `az` or `kubectl` with the credentials they already have. What an agent does with
+an answer, including sending it to its model provider, is outside Engram's control.

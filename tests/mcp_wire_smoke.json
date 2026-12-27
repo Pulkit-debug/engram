@@ -20,27 +20,83 @@
       "target": "datatalks_prod_db"
     },
     "response": {
+      "action": "block",
+      "risk_tier": "red",
+      "environment": "production",
+      "reasons": [
+        "Operation 'terraform destroy' is destructive (deletes/destroys state).",
+        "Target is in PRODUCTION (tf:aws_db_instance datatalks_prod_db in /r/prod/main.tf).",
+        "1 dependent resource(s) found: compose:service api."
+      ],
       "operation": "terraform destroy",
       "operation_class": "destructive",
       "target": "datatalks_prod_db",
-      "environment": "production",
-      "risk_tier": "red",
-      "action": "block",
-      "dependents": [],
-      "resolved_resources": [
+      "matched_by": "name",
+      "resource_count": 1,
+      "dependent_count": 1,
+      "dependents": [
         {
-          "uid": "c4b70006fa99dd48bd03",
-          "kind": "tf:aws_db_instance",
-          "name": "datatalks_prod_db",
-          "namespace": "",
-          "file_path": "/r/prod/main.tf"
+          "kind": "compose:service",
+          "name": "api",
+          "risk_tier": "green",
+          "file": "/r/app/compose.yaml",
+          "rel_type": "DEPENDS_ON"
         }
       ],
-      "incident_refs": [],
-      "reasons": [
-        "Operation 'terraform destroy' is destructive (deletes/destroys state).",
-        "Target is in PRODUCTION."
-      ]
+      "resolved_resources": [
+        {
+          "kind": "tf:aws_db_instance",
+          "name": "datatalks_prod_db",
+          "environment": "production",
+          "risk_tier": "red",
+          "file": "/r/prod/main.tf"
+        }
+      ],
+      "incident_refs": []
+    }
+  },
+  "infra_context_call": {
+    "args": {
+      "target": "prod/main.tf",
+      "token_budget": 1000
+    },
+    "response": {
+      "target": "prod/main.tf",
+      "found": true,
+      "summary": {
+        "matched_by": "partial path",
+        "resource_count": 1,
+        "file_count": 1,
+        "environments": [
+          "production"
+        ],
+        "risk_tier": "red",
+        "formats": [
+          "tf"
+        ]
+      },
+      "resources": [
+        {
+          "kind": "tf:aws_db_instance",
+          "name": "datatalks_prod_db",
+          "environment": "production",
+          "risk_tier": "red",
+          "file": "/r/prod/main.tf"
+        }
+      ],
+      "dependencies": [],
+      "env_vars": {
+        "defined": [
+          {
+            "name": "DATABASE_URL",
+            "value": "postgres://app:<redacted>@db.prod:5432/app",
+            "file": "/r/prod/main.tf"
+          }
+        ],
+        "referenced": [],
+        "external_definitions": []
+      },
+      "recent_changes": []
     }
   },
   "trace_env_var_call": {
@@ -49,63 +105,73 @@
     },
     "response": {
       "var_name": "DATABASE_URL",
+      "found": true,
+      "defined_count": 1,
+      "referenced_count": 1,
       "defined_in": [
         {
           "file": "/r/prod/main.tf",
-          "value": "postgres://...",
-          "project": "/r"
+          "project": "/r",
+          "value": "postgres://app:<redacted>@db.prod:5432/app"
         }
       ],
-      "referenced_in": []
+      "referenced_in": [
+        {
+          "file": "/r/app/compose.yaml",
+          "project": "/r"
+        }
+      ]
     }
   },
-  "infra_context_call": {
+  "dependents_of_call": {
     "args": {
-      "target": "datatalks_prod_db",
-      "token_budget": 1000
+      "target": "datatalks_prod_db"
     },
     "response": {
       "target": "datatalks_prod_db",
       "found": true,
-      "summary": {
-        "target": "datatalks_prod_db",
-        "resource_count": 1,
-        "environments": [
-          "production"
-        ],
-        "risk_tier": "red",
-        "formats": [
-          "tf"
-        ],
-        "file_count": 1
-      },
-      "resources": [
+      "matched_by": "name",
+      "matched": [
         {
           "kind": "tf:aws_db_instance",
           "name": "datatalks_prod_db",
-          "namespace": "",
           "environment": "production",
           "risk_tier": "red",
-          "file_path": "/r/prod/main.tf",
-          "properties": {}
+          "file": "/r/prod/main.tf"
         }
       ],
-      "env_vars": {
-        "defined": [
-          {
-            "name": "DATABASE_URL",
-            "value": "postgres://...",
-            "file": "/r/prod/main.tf"
-          }
-        ],
-        "referenced": [],
-        "external_definitions": []
-      },
-      "dependencies": [],
-      "recent_changes": [
+      "dependent_count": 1,
+      "dependents": [
         {
-          "path": "/r/prod/main.tf",
-          "modified_at": "2026-05-14T00:00:00Z"
+          "kind": "compose:service",
+          "name": "api",
+          "risk_tier": "green",
+          "file": "/r/app/compose.yaml",
+          "rel_type": "DEPENDS_ON"
+        }
+      ]
+    }
+  },
+  "infra_diff_call": {
+    "args": {
+      "days": 3650
+    },
+    "response": {
+      "window_days": 3650,
+      "indexed_at": "2026-12-26T15:56:44.822120+00:00",
+      "count": 2,
+      "files": [
+        {
+          "file": "/r/app/compose.yaml",
+          "modified_at": "2026-05-14T00:00:00+00:00",
+          "risk_tier": "green",
+          "project": "r"
+        },
+        {
+          "file": "/r/prod/main.tf",
+          "modified_at": "2026-05-14T00:00:00+00:00",
+          "risk_tier": "red",
+          "project": "r"
         }
       ]
     }
@@ -114,15 +180,57 @@
     "args": {
       "scope": "all"
     },
-    "response_keys": [
-      "adjacency",
-      "edge_count",
-      "found",
-      "mermaid",
-      "node_count",
-      "nodes",
-      "scope"
-    ],
-    "node_count": 0
+    "response": {
+      "scope": "all",
+      "found": true,
+      "node_count": 2,
+      "edge_count": 1,
+      "nodes": {
+        "datatalks_prod_db": {
+          "formats": [
+            "tf"
+          ],
+          "environments": [
+            "production"
+          ],
+          "risk_tier": "red",
+          "resource_count": 1
+        },
+        "api": {
+          "formats": [
+            "compose"
+          ],
+          "environments": [],
+          "risk_tier": "green",
+          "resource_count": 1
+        }
+      },
+      "adjacency": {
+        "api": [
+          "datatalks_prod_db"
+        ]
+      },
+      "mermaid": "graph LR\n    classDef red fill:#ffd5d5,stroke:#c0392b,color:#000\n    classDef orange fill:#ffe7b3,stroke:#d68910,color:#000\n    classDef green fill:#d5f5dd,stroke:#27ae60,color:#000\n    n_datatalks_prod_db[\"datatalks_prod_db<br/><small>production</small>\"]:::red\n    n_api[\"api\"]:::green\n    n_api --> n_datatalks_prod_db"
+    }
+  },
+  "verify_context_call": {
+    "args": {
+      "file_path": "/r/AGENTS.md"
+    },
+    "response": {
+      "file_path": "/r/AGENTS.md",
+      "verified": false,
+      "status": "unverifiable",
+      "message": "the file does not exist"
+    }
+  },
+  "forget_call": {
+    "args": {
+      "memory_id": "4494e896fc40e254"
+    },
+    "response": {
+      "id": "4494e896fc40e254",
+      "deleted": true
+    }
   }
 }

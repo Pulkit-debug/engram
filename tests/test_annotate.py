@@ -2,20 +2,26 @@
 
 from pathlib import Path
 
+from engram.crawler import content_hash
 from engram.graph import (
     FileRow, ProjectRow, ResourceRow,
     resource_uid, upsert_file, upsert_project, upsert_resource,
 )
 from engram.output.annotate import (
-    apply_plan, plan_annotations, unlabel_all, ENGRAM_LABEL_PREFIX,
+    apply_plan, plan_annotations, unlabel_all,
 )
+
+
+def _hash(file_path: str) -> str:
+    """What the crawler stores; label refuses a file that no longer matches it."""
+    return content_hash(Path(file_path).read_bytes(), Path(file_path))
 
 
 def _seed_k8s(conn, file_path: str):
     upsert_project(conn, ProjectRow(path="/r", name="r", project_type="k8s"))
     upsert_file(conn, FileRow(
         path=file_path, project_path="/r", name="payments.yaml", extension=".yaml",
-        size_bytes=200, content_hash="h", modified_at="2026-05-14T00:00:00Z",
+        size_bytes=200, content_hash=_hash(file_path), modified_at="2026-05-14T00:00:00Z",
         risk_tier="red",
     ))
     uid = resource_uid("k8s:Deployment", "payments", "prod", file_path)
@@ -107,7 +113,7 @@ def test_terraform_tag_injection(tmp_db, tmp_path):
     upsert_project(tmp_db, ProjectRow(path="/r", name="r", project_type="terraform"))
     upsert_file(tmp_db, FileRow(
         path=str(fp), project_path="/r", name="main.tf", extension=".tf",
-        size_bytes=200, content_hash="h", modified_at="2026-05-14T00:00:00Z",
+        size_bytes=200, content_hash=_hash(str(fp)), modified_at="2026-05-14T00:00:00Z",
         risk_tier="red",
     ))
     uid = resource_uid("tf:aws_db_instance", "prod_db", "", str(fp))
@@ -119,5 +125,5 @@ def test_terraform_tag_injection(tmp_db, tmp_path):
     assert plan.ops
     apply_plan(tmp_db, plan, dry_run=False)
     text = fp.read_text(encoding="utf-8")
-    assert '"engram.io/risk-tier" = "red"' in text
+    assert '"engram.io/risk-tier"    = "red"' in text
     assert 'Environment = "production"' in text  # original preserved

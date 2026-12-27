@@ -6,7 +6,7 @@ import io
 import json
 import os
 import sys
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stderr
 from unittest.mock import patch
 
 import pytest
@@ -42,7 +42,7 @@ from engram.hook.classifier import classify
     # docker
     ("docker rm -f foo", "docker rm", "foo"),
     ("docker compose down", "docker compose down", ""),
-    ("docker volume rm myvol", "docker volume", "rm"),  # naive — but flagged as infra
+    ("docker volume rm myvol", "docker volume rm", "myvol"),
 
     # aws
     ("aws rds delete-db-instance --db-instance-identifier payments-prod",
@@ -160,13 +160,15 @@ def test_hook_allows_non_infra_bash(tmp_path):
     assert rc == 0
 
 
-def test_hook_allows_when_db_missing(tmp_path):
-    """No DB at the configured path → allow but warn on stderr."""
+def test_hook_asks_when_db_missing(tmp_path, capsys):
+    """No DB → a destructive command is a question, not a silent pass."""
     payload = {"tool_name": "Bash", "tool_input": {"command": "terraform destroy"}}
     nonexistent = tmp_path / "nope"
     rc, err = _run_hook_with_stdin(payload, db_path=nonexistent)
     assert rc == 0
-    assert "DB not initialised" in err or "Allowing" in err
+    answer = json.loads(capsys.readouterr().out)["hookSpecificOutput"]
+    assert answer["permissionDecision"] == "ask"
+    assert "no index yet" in answer["permissionDecisionReason"]
 
 
 def test_hook_blocks_destructive_on_prod_resource(tmp_db, tmp_path):
@@ -183,7 +185,7 @@ def test_hook_blocks_destructive_on_prod_resource(tmp_db, tmp_path):
     db_dir = tmp_path / "data"
     db_dir.mkdir(exist_ok=True)
     cfg = Config(data_dir=db_dir, log_dir=tmp_path / "logs",
-                 watch_paths=[], embeddings_enabled=False)
+                 watch_paths=[])
     cfg.ensure_dirs()
     conn = open_db(cfg)
 
@@ -212,15 +214,18 @@ def test_hook_blocks_destructive_on_prod_resource(tmp_db, tmp_path):
     assert "PRODUCTION" in err.upper()
 
 
-def test_hook_confirms_destructive_on_unknown_target(tmp_db, tmp_path):
-    """Destructive op on unknown target → exit 1 (CONFIRM)."""
+def test_hook_confirms_destructive_on_unknown_target(tmp_db, tmp_path, capsys):
+    """Destructive op on unknown target → the user is asked.
+
+    Exit code 1 does not do that: Claude Code runs the command anyway.
+    """
     from engram.config import Config
     from engram.db import open_db
 
     db_dir = tmp_path / "data"
     db_dir.mkdir(exist_ok=True)
     cfg = Config(data_dir=db_dir, log_dir=tmp_path / "logs",
-                 watch_paths=[], embeddings_enabled=False)
+                 watch_paths=[])
     cfg.ensure_dirs()
     open_db(cfg).close()
 
@@ -229,7 +234,10 @@ def test_hook_confirms_destructive_on_unknown_target(tmp_db, tmp_path):
         "tool_input": {"command": "kubectl delete deployment unknown-svc"},
     }
     rc, _ = _run_hook_with_stdin(payload, db_path=db_dir)
-    assert rc == 1
+    assert rc == 0
+    answer = json.loads(capsys.readouterr().out)["hookSpecificOutput"]
+    assert answer["permissionDecision"] == "ask"
+    assert "unknown-svc" in answer["permissionDecisionReason"]
 
 
 def test_hook_allows_read_op(tmp_path):
@@ -240,7 +248,7 @@ def test_hook_allows_read_op(tmp_path):
     db_dir = tmp_path / "data"
     db_dir.mkdir(exist_ok=True)
     cfg = Config(data_dir=db_dir, log_dir=tmp_path / "logs",
-                 watch_paths=[], embeddings_enabled=False)
+                 watch_paths=[])
     cfg.ensure_dirs()
     open_db(cfg).close()
 
@@ -261,7 +269,7 @@ def test_hook_override_allows_red(tmp_path):
     db_dir = tmp_path / "data"
     db_dir.mkdir(exist_ok=True)
     cfg = Config(data_dir=db_dir, log_dir=tmp_path / "logs",
-                 watch_paths=[], embeddings_enabled=False)
+                 watch_paths=[])
     cfg.ensure_dirs()
     conn = open_db(cfg)
     upsert_project(conn, ProjectRow(path="/r", name="r"))
@@ -336,9 +344,9 @@ def test_installer_creates_new_settings(tmp_path, monkeypatch):
     assert "hooks" in config
     pre = config["hooks"]["PreToolUse"]
     assert len(pre) == 1
-    assert pre[0]["matcher"] == "Bash"
-    assert any("engram" in h["command"] and "hook" in h["command"]
-               for h in pre[0]["hooks"])
+    assert pre[0]["matcher"] == "Bash|PowerShell"
+    started = " ".join([pre[0]["hooks"][0]["command"], *pre[0]["hooks"][0].get("args", [])])
+    assert "engram" in started and "hook" in started
 
 
 def test_installer_preserves_existing_hooks(tmp_path, monkeypatch):
@@ -364,15 +372,9 @@ def test_installer_preserves_existing_hooks(tmp_path, monkeypatch):
     result = install_hook("claude-code", dry_run=False)
     assert result["action"] == "created"
 
-    config = json.loads((tmp_path / "settings.json").read_text())
-    bash_matcher = next(m for m in config["hooks"]["PreToolUse"]
-                        if m["matcher"] == "Bash")
-    # Both hooks must be present.
-    commands = [h["command"] for h in bash_matcher["hooks"]]
-    assert any("some-other-hook" in c for c in commands)
-    assert any("engram" in c and "hook" in c for c in commands)
-    # Write matcher untouched.
-    assert any(m["matcher"] == "Write" for m in config["hooks"]["PreToolUse"])
+    pre = json.loads((tmp_path / "settings.json").read_text())["hooks"]["PreToolUse"]
+    assert pre[:2] == pre_existing["hooks"]["PreToolUse"]
+    assert [m["matcher"] for m in pre] == ["Bash", "Write", "Bash|PowerShell"]
 
 
 def test_installer_idempotent(tmp_path, monkeypatch):
@@ -385,14 +387,26 @@ def test_installer_idempotent(tmp_path, monkeypatch):
     install_hook("claude-code", dry_run=False)
     second = install_hook("claude-code", dry_run=False)
     assert second["action"] == "unchanged"
-    # Only one engram entry.
-    config = json.loads((tmp_path / "settings.json").read_text())
-    bash_matcher = next(m for m in config["hooks"]["PreToolUse"]
-                        if m["matcher"] == "Bash")
-    engram_entries = [h for h in bash_matcher["hooks"]
-                      if isinstance(h.get("command"), str)
-                      and "engram" in h["command"] and "hook" in h["command"]]
-    assert len(engram_entries) == 1
+    pre = json.loads((tmp_path / "settings.json").read_text())["hooks"]["PreToolUse"]
+    assert len(pre) == 1 and len(pre[0]["hooks"]) == 1
+
+
+def test_installer_moves_the_entry_of_an_older_version(tmp_path, monkeypatch):
+    """Older versions watched the Bash tool only, so PowerShell went unchecked on Windows."""
+    path = tmp_path / "settings.json"
+    monkeypatch.setattr("engram.hook.installer._claude_settings_path", lambda: path)
+    from engram.hook.installer import install_hook, uninstall_hook
+
+    other = {"type": "command", "command": "/usr/local/bin/some-other-hook"}
+    old = {"type": "command", "command": "/old/bin/engram-hook"}
+    path.write_text(json.dumps({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [other, old]}]}}))
+    assert install_hook("claude-code")["action"] == "updated"
+    pre = json.loads(path.read_text())["hooks"]["PreToolUse"]
+    assert pre[0] == {"matcher": "Bash", "hooks": [other]}
+    assert pre[1]["matcher"] == "Bash|PowerShell" and len(pre[1]["hooks"]) == 1
+    assert install_hook("claude-code")["action"] == "unchanged"
+    assert uninstall_hook("claude-code")["action"] == "removed"
+    assert json.loads(path.read_text())["hooks"]["PreToolUse"] == [{"matcher": "Bash", "hooks": [other]}]
 
 
 def test_installer_uninstall(tmp_path, monkeypatch):

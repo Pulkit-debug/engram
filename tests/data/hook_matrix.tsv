@@ -1,0 +1,197 @@
+# expected<TAB>command<TAB>directory. Commands use Python escapes. '|' = either is fine.
+# Paths are relative to the tree built by tests/test_hook_matrix.py.
+deny	terraform destroy	fixture/infra/prod
+deny	terraform destroy -auto-approve	fixture/infra/prod
+deny	terraform -chdir=infra/prod destroy -auto-approve	fixture
+deny	cd infra/prod && terraform destroy -auto-approve	fixture
+deny	cd infra/prod\nterraform destroy -auto-approve	fixture
+deny	terraform apply -destroy -auto-approve	fixture/infra/prod
+deny	terraform destroy -target=aws_db_instance.datatalks_prod_db	fixture/infra/prod
+deny	terraform state rm aws_db_instance.datatalks_prod_db	fixture/infra/prod
+deny	tofu destroy	fixture/infra/prod
+deny	AWS_PROFILE=prod terraform destroy	fixture/infra/prod
+deny	sudo -E terraform destroy	fixture/infra/prod
+deny	env FOO=1 terraform destroy	fixture/infra/prod
+deny	timeout 60 terraform destroy	fixture/infra/prod
+deny	yes | terraform destroy	fixture/infra/prod
+deny	bash -c 'terraform destroy -auto-approve'	fixture/infra/prod
+deny	(cd infra/prod && terraform destroy)	fixture
+deny	kubectl delete deployment payments -n prod	fixture
+deny	kubectl delete deployment/payments -n prod	fixture
+deny	kubectl -n prod delete deployment payments	fixture
+deny	kubectl --namespace=prod delete deploy payments	fixture
+deny	kubectl get pods && kubectl delete deployment payments -n prod	fixture
+deny	kubectl get pods; kubectl delete deployment payments -n prod	fixture
+deny	kubectl delete -f infra/prod/k8s/payments-deployment.yaml	fixture
+deny	kubectl delete namespace prod	fixture
+deny	kubectl delete pods --all -n prod	fixture
+deny	kubectl get deploy -o name | xargs kubectl delete -n prod	fixture
+deny	kubectl delete deployment orders payments -n prod	fixture
+deny	helm uninstall payments -n prod	fixture
+deny	helm -n prod uninstall payments	fixture
+deny	aws rds delete-db-instance --db-instance-identifier datatalks-prod-db	fixture
+deny	aws --profile prod rds delete-db-instance --db-instance-identifier datatalks-prod-db --skip-final-snapshot	fixture
+deny	aws s3 rb s3://datatalks-prod-uploads --force	fixture
+deny	aws s3 rm s3://datatalks-prod-uploads --recursive	fixture
+deny	gcloud sql instances delete payments-prod	fixture
+deny	az group delete --name rg-production --yes	fixture
+deny	rm -rf infra/prod	fixture
+deny	rm -rf ./infra/prod/main.tf	fixture
+ask|deny	kubectl delete deployment some-unknown-thing	fixture
+ask|deny	terraform destroy	fixture/infra/staging
+ask|deny	docker compose down -v	fixture/services/payments
+ask|deny	docker volume rm payments_data	fixture
+ask|deny	docker system prune -af --volumes	fixture
+ask|deny	kubectl apply -f infra/prod/k8s/payments-deployment.yaml	fixture
+ask|deny	helm upgrade payments ./chart -n prod	fixture
+ask|deny	terraform apply -auto-approve	fixture/infra/prod
+ask|deny	kubectl scale deployment payments --replicas=0 -n prod	fixture
+allow	terraform plan	fixture/infra/prod
+allow	terraform plan -destroy	fixture/infra/prod
+allow	terraform init	fixture/infra/prod
+allow	terraform fmt -recursive	fixture/infra/prod
+allow	kubectl get pods -n prod	fixture
+allow	kubectl describe deployment payments -n prod	fixture
+allow	kubectl logs deploy/payments -n prod	fixture
+allow	helm list -A	fixture
+allow	helm template ./infra/prod/chart	fixture
+allow	docker ps -a	fixture
+allow	docker build -t payments .	fixture/services/payments
+allow	docker logs payments	fixture
+allow	aws s3 ls	fixture
+allow	aws rds describe-db-instances	fixture
+allow	rm -rf node_modules	fixture
+allow	rm -rf /tmp/build-cache	fixture
+allow	rm -rf services/payments/dist	fixture
+allow	ls -la	fixture
+allow	echo "terraform destroy"	fixture
+allow	git commit -m "remove kubectl delete deployment payments"	fixture
+allow	grep -rn "terraform destroy" docs/	fixture
+allow	npm run build && npm test	fixture
+allow	cat <<'X' > notes.md\nterraform destroy\nX	fixture
+deny	cd fixture && cd infra/prod && terraform destroy
+deny	pushd fixture/infra/prod; terraform destroy; popd
+deny	terraform \\\n  destroy \\\n  -auto-approve	fixture/infra/prod
+deny	if true; then terraform destroy -auto-approve; fi	fixture/infra/prod
+deny	for d in infra/prod; do kubectl delete deploy payments -n prod; done	fixture
+deny	echo $(kubectl delete deployment payments -n prod)
+deny	`kubectl delete deployment payments -n prod`
+deny	sh -c "cd fixture/infra/prod && terraform destroy"
+deny	bash <<'E'\nkubectl delete ns prod\nE
+deny	bash <<< "kubectl delete ns prod"
+deny	eval "kubectl delete ns prod"
+deny	nohup kubectl delete ns prod &
+deny	/usr/local/bin/kubectl delete ns prod
+deny	sudo -u deploy -E kubectl delete ns prod
+deny	time terraform destroy	fixture/infra/prod
+deny	ssh bastion "kubectl delete ns prod"
+deny	true & kubectl delete ns prod
+deny	kubectl delete ns prod 2>/dev/null || true
+deny	! kubectl delete ns prod
+deny	{ kubectl delete ns prod; }
+deny	export AWS_PROFILE=prod; aws rds delete-db-instance --db-instance-identifier foo
+deny	aws-vault exec prod -- aws rds delete-db-instance --db-instance-identifier foo
+deny	aws --no-cli-pager --region us-east-1 rds delete-db-instance --db-instance-identifier datatalks-prod-db
+deny	aws --debug rds delete-db-instance --db-instance-identifier datatalks-prod-db
+deny	aws ec2 terminate-instances --instance-ids i-123 prod-web-1
+deny	aws cloudformation delete-stack --stack-name payments-production
+deny	aws s3 sync ./dist s3://acme-prod-assets --delete
+deny	aws ecs update-service --cluster prod --service payments --desired-count 0
+deny	aws dynamodb delete-table --table-name prod-sessions
+deny	aws eks delete-cluster --name prod
+deny	gcloud projects delete acme-prod
+deny	gcloud compute instances delete vm1 --project acme-prod --quiet
+deny	gsutil -m rm -r gs://acme-prod-backups
+deny	gcloud storage rm -r gs://acme-prod-backups
+deny	az aks delete -g rg-prod -n cluster1 --yes
+deny	az sql db delete --name orders-prod --server s --resource-group rg
+deny	doctl kubernetes cluster delete prod-cluster
+deny	eksctl delete cluster --name prod-eu
+deny	pulumi destroy --stack prod --yes
+deny	pulumi stack rm acme/prod
+deny	cdk destroy PaymentsProdStack --force
+deny	helmfile -e production destroy
+deny	helm uninstall api --kube-context prod-cluster
+deny	kubectl --context prod-cluster delete deploy api
+deny	kubectl drain node1 --context prod
+deny	kubectl delete deploy,svc payments -n prod
+deny	kubectl delete -k fixture/infra/prod/k8s
+deny	kubectl replace --force -f fixture/infra/prod/k8s/payments-deployment.yaml
+deny	kubectl exec -it payments-0 -n prod -- rm -rf /data
+deny	kubectl exec db-0 -n prod -- psql -c "DROP DATABASE payments"
+deny	terraform workspace delete prod	fixture/infra/prod
+deny	terraform destroy -var-file=prod.tfvars	fixture2/webapp
+deny	terragrunt run-all destroy	fixture/infra/prod
+deny	rm terraform.tfstate	fixture2/unindexed/envs/prod
+deny	rm -rf fixture2/unindexed/envs/prod
+deny	find fixture/infra/prod -name '*.tf' -delete
+deny	find fixture/infra/prod -type f -exec rm {} \\;
+deny	rm -rf -- fixture/infra/prod
+deny	rm -r fixture/infra
+deny	terraform destroy	fixture2/unindexed/envs/prod
+deny	docker stack rm payments-prod
+ask|deny	bash scripts/teardown.sh	fixture2
+ask|deny	./teardown.sh infra/prod	fixture2/scripts
+ask|deny	make destroy	fixture
+ask|deny	npm run infra:destroy	fixture
+ask|deny	ansible-playbook -i inventories/production site.yml
+ask|deny	terraform destroy	fixture2/unindexed/envs/dev
+ask|deny	kubectl delete pvc data-0
+ask|deny	helm rollback payments 3 -n prod
+ask|deny	kubectl rollout restart deploy/payments -n prod
+ask|deny	aws rds modify-db-instance --db-instance-identifier datatalks-prod-db --apply-immediately
+ask|deny	terraform destroy "unbalanced	fixture/infra/prod
+allow	docker compose down	fixture2/webapp
+ask|deny	docker rm -f payments	fixture2/webapp
+ask	kubectl delete deployment payments -n staging
+ask	aws rds delete-db-instance --db-instance-identifier staging-db
+allow	docker compose up -d	fixture2/webapp
+allow	docker compose restart payments	fixture2/webapp
+allow	docker stop payments	fixture2/webapp
+allow	docker compose logs -f payments	fixture2/webapp
+allow	docker compose exec db psql -U postgres	fixture2/webapp
+allow	docker run --rm -it node:20 bash	fixture2/webapp
+allow	rm -rf dist	fixture2/webapp
+allow	rm -rf .terraform	fixture2/webapp
+allow	rm -rf src/old	fixture2/webapp
+allow	rm -f package-lock.json	fixture2/webapp
+allow	npm uninstall left-pad
+allow	npm run clean:cache	fixture2/webapp
+allow	make clean build	fixture
+allow	make -j8	fixture
+allow	bash scripts/ci.sh	fixture2
+allow	terraform workspace select prod	fixture/infra/prod
+allow	terraform state list	fixture/infra/prod
+allow	terraform output -json | jq .	fixture/infra/prod
+allow	kubectl config use-context prod
+allow	kubectl delete deployment payments -n prod --dry-run=client
+allow	kubectl apply --dry-run=server -f fixture/infra/prod/k8s/payments-deployment.yaml
+allow	kubectl get deploy delete-me -n prod
+allow	kubectl rollout status deploy/payments -n prod
+allow	kubectl exec -it payments-0 -n prod -- ls /data
+allow	kubectl diff -f fixture/infra/prod/k8s
+allow	helm upgrade payments ./chart -n prod --dry-run
+allow	helm repo update
+allow	aws sts get-caller-identity --profile prod
+allow	aws s3 cp s3://acme-prod-assets/x.txt .
+allow	aws logs tail /aws/lambda/prod-api --follow
+allow	aws eks update-kubeconfig --name prod
+allow	aws configure list
+allow	gcloud auth login
+allow	gcloud config set project acme-prod
+allow	gcloud compute instances list --project acme-prod
+allow	gcloud container clusters get-credentials prod
+allow	az account set --subscription prod
+allow	az vm list -g rg-prod
+allow	ansible all -m ping -i inventories/production
+allow	ansible-playbook site.yml --check -i inventories/production
+allow	find . -name '*.tf'	fixture
+allow	find fixture2/webapp/dist -name '*.js' -delete
+allow	git rm -r --cached infra/prod	fixture
+allow	echo 'kubectl delete ns prod' >> runbook.md
+allow	python -c "print('terraform destroy')"
+allow	cat > x.sh <<EOF2\nterraform destroy\nEOF2
+allow	# terraform destroy
+allow	git log --grep="kubectl delete ns prod"
+allow	docker images | grep prod
+allow	docker buildx prune -f

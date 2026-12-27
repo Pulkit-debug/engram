@@ -241,7 +241,7 @@ def test_cfn_prod_resource_blocks_via_blast_radius(tmp_db):
         (repo / "template.yaml").write_text(SIMPLE_CFN, encoding="utf-8")
 
         cfg = Config(data_dir=Path(tmp) / "data", log_dir=Path(tmp) / "logs",
-                     watch_paths=[repo], embeddings_enabled=False)
+                     watch_paths=[repo])
         cfg.ensure_dirs()
         index_paths(tmp_db, cfg)
 
