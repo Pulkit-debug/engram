@@ -189,8 +189,9 @@ def _kubectl(cmd: SimpleCommand) -> CommandIntent:
         hit = _inner_destructive(inner)
         if hit:
             op, cls = f"kubectl exec {hit}", DESTRUCTIVE
-        return CommandIntent(op, rest[0] if rest else "", True, "command inside a pod",
-                             op_class=cls, targets=rest[:1], namespace=namespace, cwd=cmd.cwd,
+        pod = (container_command(cmd.argv) or (rest[0] if rest else "", []))[0]
+        return CommandIntent(op, pod, True, "command inside a pod",
+                             op_class=cls, targets=[pod] if pod else [], namespace=namespace, cwd=cmd.cwd,
                              kube_context=a.first("--context", "--cluster"), uses_kube=True)
     elif verb in _KUBE_READ:
         cls = READ

@@ -569,6 +569,14 @@ _TOOL_IMAGES = {"aws-cli": "aws", "terraform": "terraform", "opentofu": "tofu", 
                 "rclone": "rclone", "restic": "restic"}
 
 
+def _bundle_takes_value(flag: str) -> bool:
+    """`-itu root`: the last of several short options in one word takes the next word."""
+    if flag.startswith("--") or not flag[1:].isalpha():
+        return False
+    valued = [f"-{c}" in _CONTAINER_VALUED for c in flag[1:]]
+    return valued[-1] and not any(valued[:-1])          # in `-uroot` the value is attached
+
+
 def container_command(argv: list[str]) -> tuple[str, list[str]] | None:
     """(container, command) of `docker exec db psql ...`, `docker run image ...` and the like.
 
@@ -591,7 +599,7 @@ def container_command(argv: list[str]) -> tuple[str, list[str]] | None:
                 return None
             if len(words) == 2 and not kube:
                 break
-        elif not eq and flag in _CONTAINER_VALUED:
+        elif not eq and (flag in _CONTAINER_VALUED or _bundle_takes_value(flag)):
             i += 1
             value = argv[i] if i < len(argv) else ""
         if flag == "--entrypoint":
