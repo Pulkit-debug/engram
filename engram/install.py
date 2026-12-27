@@ -90,7 +90,12 @@ def own_script(name: str) -> str:
     The PATH entry is preferred because upgrades keep it stable, but only if it is this
     installation: an older engram that comes first on PATH must not be the one wired up.
     """
-    own = Path(sys.executable).parent / (f"{name}.exe" if os.name == "nt" else name)
+    folder = Path(sys.executable).parent
+    own = folder / name
+    if os.name == "nt":
+        # In a venv python.exe sits in Scripts itself; a system-wide one sits a level above it.
+        own = next((p for p in (folder / f"{name}.exe", folder / "Scripts" / f"{name}.exe")
+                    if p.exists()), own)
     on_path = shutil.which(name)
     if own.exists():
         return on_path if on_path and os.path.samefile(on_path, own) else str(own)

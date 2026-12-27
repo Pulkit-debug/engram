@@ -345,8 +345,8 @@ def test_installer_creates_new_settings(tmp_path, monkeypatch):
     pre = config["hooks"]["PreToolUse"]
     assert len(pre) == 1
     assert pre[0]["matcher"] == "Bash|PowerShell"
-    assert any("engram" in h["command"] and "hook" in h["command"]
-               for h in pre[0]["hooks"])
+    started = " ".join([pre[0]["hooks"][0]["command"], *pre[0]["hooks"][0].get("args", [])])
+    assert "engram" in started and "hook" in started
 
 
 def test_installer_preserves_existing_hooks(tmp_path, monkeypatch):
